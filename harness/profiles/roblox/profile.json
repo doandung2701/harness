@@ -1,0 +1,17 @@
+{
+  "description": "Roblox game builder: Rojo project, Luau lint/format (selene, StyLua), logic tests with Lune",
+  "commands": {"setup": "make setup", "dev": "make dev", "test": "make test", "check": "make check"},
+  "tools": [
+    {"name": "rokit", "cmd": ["rokit", "--version"], "why": "installs the pinned toolchain from rokit.toml", "fix": "install Rokit (https://github.com/rojo-rbx/rokit), then: rokit install"},
+    {"name": "rojo", "cmd": ["rojo", "--version"], "why": "build the place file and sync to Studio", "fix": "rokit install"},
+    {"name": "selene", "cmd": ["selene", "--version"], "why": "Luau lint", "fix": "rokit install"},
+    {"name": "stylua", "cmd": ["stylua", "--version"], "why": "Luau format check", "fix": "rokit install"},
+    {"name": "lune", "cmd": ["lune", "--version"], "why": "run pure-Luau logic tests outside Studio", "fix": "rokit install"}
+  ],
+  "agent_bash": ["make", "rojo", "selene", "stylua", "lune"],
+  "debug_patterns": ["print(\"DEBUG", "warn(\"DEBUG", "-- HACK"],
+  "gitignore": ["*.rbxl", "*.rbxlx", "*.rbxl.lock", "sourcemap.json"],
+  "seed_features": [
+    {"id": "F01", "behavior": "Harness smoke: `make check` passes (lint + format + Lune tests + rojo build)", "verification": "make check"}
+  ]
+}

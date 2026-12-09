@@ -1,0 +1,119 @@
+{
+  "description": "Content video studio: code engine (Node/TS, Remotion, ffmpeg) + channels/ + episodes in projects/<channel>/<episode>, checked stage by stage",
+  "commands": {
+    "setup": "make setup",
+    "dev": "make dev",
+    "test": "make test",
+    "check": "make check"
+  },
+  "tools": [
+    {
+      "name": "node",
+      "cmd": [
+        "node",
+        "--version"
+      ],
+      "when": "package.json",
+      "why": "studio engine build/test",
+      "fix": "nvm install 22 (engine needs >=22.5)"
+    },
+    {
+      "name": "python3",
+      "cmd": [
+        "python3",
+        "--version"
+      ],
+      "why": "episode checker (.harness/tools/check_episode.py)",
+      "fix": "brew install python"
+    },
+    {
+      "name": "ffmpeg",
+      "cmd": [
+        "ffmpeg",
+        "-version"
+      ],
+      "why": "render + loudness check (ebur128)",
+      "fix": "brew install ffmpeg"
+    },
+    {
+      "name": "ffprobe",
+      "cmd": [
+        "ffprobe",
+        "-version"
+      ],
+      "why": "size / fps / duration checks",
+      "fix": "comes with ffmpeg"
+    },
+    {
+      "name": "whisper-cli",
+      "cmd": [
+        "sh",
+        "-c",
+        "command -v whisper-cli && test -f ~/.cache/whisper/ggml-large-v3-turbo.bin"
+      ],
+      "optional": true,
+      "why": "voice QA: catch misread / looped lines",
+      "fix": "brew install whisper-cpp && curl -L -o ~/.cache/whisper/ggml-large-v3-turbo.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
+    }
+  ],
+  "agent_bash": [
+    "make",
+    "npm",
+    "npx",
+    "node",
+    "python3",
+    "ffmpeg",
+    "ffprobe",
+    "whisper-cli",
+    "STUDIO_CHANNEL="
+  ],
+  "checker_bash": [
+    "ffprobe",
+    "python3 .harness/tools/check_episode.py"
+  ],
+  "timeout_s": 7200,
+  "debug_patterns": [
+    "debugger;",
+    ".only(",
+    "breakpoint()",
+    "pdb.set_trace"
+  ],
+  "gitignore": [
+    "node_modules/",
+    "dist/",
+    "out/",
+    ".venv/",
+    "__pycache__/"
+  ],
+  "seed_features": [
+    {
+      "id": "F01",
+      "behavior": "Harness smoke: `make check` passes on a clean checkout (engine build + lint + tests)",
+      "verification": "make check"
+    }
+  ],
+  "feature_templates": {
+    "episode": [
+      {
+        "behavior": "{ep}: script follows the channel rules (structure, pauses, sources)",
+        "verification": "python3 .harness/tools/check_episode.py {ep} --stage script",
+        "tier": "normal"
+      },
+      {
+        "behavior": "{ep}: every shot drawn, storyboard built, owner approved the storyboard",
+        "verification": "python3 .harness/tools/check_episode.py {ep} --stage media",
+        "tier": "easy"
+      },
+      {
+        "behavior": "{ep}: every line voiced in every language and passes the voice checks",
+        "verification": "python3 .harness/tools/check_episode.py {ep} --stage voices",
+        "tier": "easy"
+      },
+      {
+        "behavior": "{ep}: deliverables for every language match spec (size, fps, duration, loudness, dub sync, subtitles, covers); owner listened",
+        "verification": "python3 .harness/tools/check_episode.py {ep} --stage render",
+        "tier": "easy"
+      }
+    ]
+  }
+}

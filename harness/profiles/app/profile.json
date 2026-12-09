@@ -1,0 +1,16 @@
+{
+  "description": "Mobile/web app builder: ios/ (Xcode), android/ (Gradle), web/ (npm)",
+  "commands": {"setup": "make setup", "dev": "make dev", "test": "make test", "check": "make check"},
+  "tools": [
+    {"name": "node", "cmd": ["node", "--version"], "when": "web/package.json", "why": "web/ build and tests", "fix": "install Node LTS (nvm install --lts)"},
+    {"name": "npm", "cmd": ["npm", "--version"], "when": "web/package.json", "why": "web/ dependencies", "fix": "comes with Node"},
+    {"name": "java", "cmd": ["java", "-version"], "when": "android", "why": "Gradle builds for android/", "fix": "brew install --cask temurin@17"},
+    {"name": "xcodebuild", "cmd": ["xcodebuild", "-version"], "when": "ios", "why": "build and test ios/", "fix": "install Xcode, then: sudo xcode-select -s /Applications/Xcode.app"}
+  ],
+  "agent_bash": ["make", "npm", "npx", "./gradlew", "xcodebuild", "xcrun simctl"],
+  "debug_patterns": ["console.log(", "debugger;", "Log.d(\"DEBUG", "print(\"DEBUG", "fatalError(\"TODO"],
+  "gitignore": ["node_modules/", "build/", "DerivedData/", ".gradle/", "local.properties", "keystore.properties", "*.jks"],
+  "seed_features": [
+    {"id": "F01", "behavior": "Harness smoke: `make check` passes on a clean checkout (build + unit tests for every platform dir present)", "verification": "make check"}
+  ]
+}

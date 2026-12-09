@@ -1,0 +1,15 @@
+{
+  "_doc": "From channels/the-kid-was-right/brief.md (owner 2026-12-08/09): kid pauses, 33-38 s Shorts, bilingual EN + VI dub synced to the EN video.",
+  "short": {"dur": [33, 38]},
+  "lufs": [-15.6, -14.0],
+  "langs": {
+    "en": ["video.mp4", "cover.png", "caption.txt", "subtitles.en.srt"],
+    "vi": ["audio-vi.wav", "audio-vi.mp3", "cover.png", "subtitles.vi.srt"]
+  },
+  "dub_ref": "en/video.mp4",
+  "dub_sync_ms": 50,
+  "script": {"sources_required": true, "min_pause": 0.45, "first_line_pause": 0.8},
+  "media": {"storyboard": true},
+  "approvals": {"media": ["storyboard"], "render": ["listen"]},
+  "commands": {"voices": []}
+}

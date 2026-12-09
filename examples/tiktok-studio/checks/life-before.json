@@ -1,0 +1,6 @@
+{
+  "_doc": "life-before: English-only history shorts. Owner draws pictures by hand from the studio's prompts, so there's no storyboard step. Captions are burned in, so there's no .srt deliverable.",
+  "langs": {"en": ["video.mp4", "cover.png", "caption.txt"]},
+  "media": {"storyboard": false},
+  "approvals": {"media": [], "render": ["listen"]}
+}

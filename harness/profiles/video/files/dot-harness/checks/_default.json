@@ -1,0 +1,16 @@
+{
+  "_doc": "Episode rules for every channel. Layering: _default -> kind-<kind> -> channels/<id>/channel.json length.long -> <channel>.json. Set a lang to null to drop it.",
+  "fps": 30,
+  "lufs": [-15.6, -14.0],
+  "short": {"size": "1080x1920", "dur": [15, 60]},
+  "long": {"size": "1920x1080", "dur": [180, 1800]},
+  "langs": {
+    "en": ["video.mp4", "cover.png", "caption.txt", "subtitles.en.srt"]
+  },
+  "dub_ref": "en/video.mp4",
+  "dub_sync_ms": 50,
+  "script": {"sources_required": true, "min_pause": null, "first_line_pause": null, "min_words": null},
+  "media": {"storyboard": true},
+  "approvals": {"media": ["storyboard"], "render": ["listen"]},
+  "commands": {"script": [], "media": [], "voices": [], "render": []}
+}

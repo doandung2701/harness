@@ -1,0 +1,10 @@
+{
+  "_doc": "Explainer kind: one 16:9 long video + Shorts per language, stickman stage (no drawn media).",
+  "langs": {
+    "en": ["long.mp4", "long.srt", "description.txt", "thumbnail.png", "shorts/*/video.mp4", "shorts/*/cover.png", "shorts/*/caption.txt"],
+    "vi": ["long.mp4", "long.srt", "description.txt", "thumbnail.png", "shorts/*/video.mp4", "shorts/*/cover.png", "shorts/*/caption.txt"]
+  },
+  "dub_ref": null,
+  "media": {"storyboard": false},
+  "approvals": {"media": []}
+}
