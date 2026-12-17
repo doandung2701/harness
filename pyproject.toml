@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harness-kit"
-version = "0.1.0"
+version = "0.3.0"
 description = "Closed-loop harness for coding agents: feature list, verification gate, maker/checker loop, trace."
 requires-python = ">=3.10"
 license = "MIT"
@@ -16,4 +16,4 @@ harness = "harness.cli:main"
 include = ["harness*"]
 
 [tool.setuptools.package-data]
-harness = ["monitor.html", "profiles/**/*", "profiles/**/.*", "profiles/**/.*/*"]
+harness = ["monitor.html", "skills.html", "profiles/**/*", "profiles/**/.*", "profiles/**/.*/*"]

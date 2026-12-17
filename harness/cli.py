@@ -13,11 +13,20 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
-from harness import monitor
+from harness import kb, monitor, skills, workbench
 from harness.agents import DEFAULT_ROUTING, TIERS, Router, default_agents, family, tail_line
+
+VERSION = "0.3.0"
+DEFAULT_POLICY = {
+    "deny_commands": [r"rm\s+-rf\s+/(?!\w)", r"(curl|wget)[^|]*\|\s*(sh|bash)", r"chmod\s+777", r"git\s+push\s+.*--force",
+                      r"core\.hooksPath"],
+    "deny_paths": [".env", "**/.env", "**/*.pem", "**/id_rsa", ".git/hooks/**", ".claude/settings.json"],
+    "deny_read_paths": [".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*"],
+}
 
 PROFILES = Path(__file__).parent / "profiles"
 FEATURES = "feature_list.json"
@@ -92,12 +101,31 @@ def read_stdin_json():
 
 
 def sh(cmd, cwd, log=None):
+    rc, out, _ = run_cmd(cmd, cwd, log)
+    return rc, out
+
+
+def run_cmd(cmd, cwd, log=None, note=""):
+    """Run a shell command, capture streams separately and timing. Returns (rc, combined, feedback_record)."""
+    t0 = time.time()
     p = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
-    out = p.stdout + p.stderr
+    rec = {"command": cmd, "stdout": p.stdout, "stderr": p.stderr, "exit_code": p.returncode,
+           "duration_ms": int((time.time() - t0) * 1000), "started_at": now(), "agent_note": note}
     if log:
         log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text(f"$ {cmd}\n{out}\nexit={p.returncode}\n")
-    return p.returncode, out
+        log.write_text(f"$ {cmd}\n{workbench.redact(p.stdout + p.stderr)}\nexit={p.returncode}\n")
+    return p.returncode, p.stdout + p.stderr, rec
+
+
+def changed_paths(root):
+    """Files added or modified since HEAD, plus untracked files (harness-owned files excluded)."""
+    out = set()
+    if has_head(root):
+        for line in git(root, "diff", "HEAD", "--name-only").splitlines():
+            out.add(line)
+    for line in git(root, "ls-files", "--others", "--exclude-standard").splitlines():
+        out.add(line)
+    return sorted(p for p in out if p and p != FEATURES and not p.startswith(HDIR + "/") and p != "progress.md")
 
 
 def git(root, *args, check=True):
@@ -117,11 +145,13 @@ def tail(text, n=60):
 
 
 def harness_bin():
-    """Command that hooks call. Uses the installed binary if there is one, else this checkout."""
+    """Command that hooks call. From a source checkout (tests/dev) use this checkout; otherwise the installed binary."""
+    pkg_parent = Path(__file__).resolve().parent.parent
+    if (pkg_parent / "pyproject.toml").exists():
+        return f"env PYTHONPATH={shlex.quote(str(pkg_parent))} {shlex.quote(sys.executable)} -m harness"
     w = shutil.which("harness")
     if w:
         return shlex.quote(w)
-    pkg_parent = Path(__file__).resolve().parent.parent
     return f"env PYTHONPATH={shlex.quote(str(pkg_parent))} {shlex.quote(sys.executable)} -m harness"
 
 
@@ -197,10 +227,22 @@ def cmd_init(a):
         },
     }
     put(f"{HDIR}/config.json", json.dumps(cfg, indent=2) + "\n")
+    put(f"{HDIR}/policy.json", json.dumps(DEFAULT_POLICY, indent=2) + "\n")
+    put(f"{HDIR}/VERSION", VERSION + "\n")
+    if (root / ".github" / "workflows").is_dir():
+        put(".github/workflows/harness.yml",
+            "# requires the harness CLI on PATH (install harness-kit in a prior step)\n"
+            "name: harness\n"
+            "on: [push, pull_request]\n"
+            "jobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - run: harness ci --json\n")
 
     hb = harness_bin()
     ours = {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
                             "hooks": [{"type": "command", "command": f"{hb} guard"}]}],
+            "PostToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit",
+                             "hooks": [{"type": "command", "command": f"{hb} skill validate --hook"}]}],
             "Stop": [{"hooks": [{"type": "command", "command": f"{hb} check --hook"}]}]}
     sf = root / ".claude" / "settings.json"
     if sf.exists() and not a.force:
@@ -211,7 +253,15 @@ def cmd_init(a):
         if st is None:
             skipped.append(".claude/settings.json (invalid JSON, add the hooks by hand)")
         elif " guard" in json.dumps(st.get("hooks", {})):
-            skipped.append(".claude/settings.json")
+            # old settings: add the skill validation PostToolUse hook if missing
+            if "skill validate --hook" not in json.dumps(st.get("hooks", {})):
+                st.setdefault("hooks", {}).setdefault("PostToolUse", []).extend(
+                    [{"matcher": "Edit|Write|MultiEdit|NotebookEdit",
+                      "hooks": [{"type": "command", "command": f"{hb} skill validate --hook"}]}])
+                sf.write_text(json.dumps(st, indent=2) + "\n")
+                written.append(".claude/settings.json (skill hook added)")
+            else:
+                skipped.append(".claude/settings.json")
         else:
             for ev, entries in ours.items():
                 st.setdefault("hooks", {}).setdefault(ev, []).extend(entries)
@@ -230,7 +280,8 @@ def cmd_init(a):
 
     gi = root / ".gitignore"
     lines = gi.read_text().splitlines() if gi.exists() else []
-    add = [x for x in [f"{HDIR}/logs/", *prof.get("gitignore", [])] if x not in lines]
+    add = [x for x in [f"{HDIR}/logs/", f"{HDIR}/worktrees/", f"{HDIR}/clean_state.json", f"{HDIR}/run_state.json",
+                       f"{HDIR}/approvals.jsonl", *prof.get("gitignore", [])] if x not in lines]
     if add:
         gi.write_text("\n".join(lines + add) + "\n")
 
@@ -252,7 +303,7 @@ def doctor(root, prof):
         {"name": "git", "cmd": ["git", "--version"], "why": "checkpoints and rollback", "fix": "xcode-select --install"},
         {"name": "make", "cmd": ["make", "--version"], "why": "setup/dev/test/check verbs", "fix": "xcode-select --install"},
     ] + [{"name": n, "cmd": [n, "--version"], "optional": True, "why": "agent CLI for `harness run` (at least one)",
-           "fix": f"install {n}, or drop it from run.routing"} for n in ("claude", "codex", "agy", "cursor-agent")]
+           "fix": f"install {n}, or drop it from run.routing"} for n in ("claude", "codex", "agy", "cursor-agent", "grok")]
     missing = 0
     for t in core + prof["tools"]:
         if t.get("when") and not (root / t["when"]).exists():
@@ -304,18 +355,22 @@ def cmd_add(a):
         kv = dict(x.split("=", 1) for x in a.set)
         try:
             new = [(t["behavior"].format(**kv), t["verification"].format(**{k: shlex.quote(v) for k, v in kv.items()}),
-                    a.tier or t.get("tier")) for t in tpls[a.template]]
+                    a.tier or t.get("tier"), t.get("allowed_files"), t.get("forbidden_files")) for t in tpls[a.template]]
         except KeyError as e:
             return fail(f"Template '{a.template}' needs --set {e.args[0]}=...", "it is used in the template text", f"add --set {e.args[0]}=<value>")
     elif a.behavior and a.verify:
-        new = [(a.behavior, a.verify, a.tier)]
+        new = [(a.behavior, a.verify, a.tier, a.allow or None, a.forbid or None)]
     else:
         return fail("Nothing to add", "give a behavior and --verify, or --template", 'harness add "<behavior>" --verify "<cmd>"')
-    for behavior, verify, tier in new:
+    for behavior, verify, tier, allow, forbid in new:
         n = max([int(re.sub(r"\D", "", f["id"]) or 0) for f in feats] + [0]) + 1
         feat = {"id": f"F{n:02d}", "behavior": behavior, "verification": verify, "state": "not_started", "evidence": None}
         if tier:
             feat["tier"] = tier
+        if allow:
+            feat["allowed_files"] = allow
+        if forbid:
+            feat["forbidden_files"] = forbid
         feats.append(feat)
         print(f"added F{n:02d}{f' [{tier}]' if tier else ''}: {behavior}")
     save_features(root, feats)
@@ -333,7 +388,8 @@ def cmd_approve(a):
 
 def run_verification(root, f):
     log = root / HDIR / "logs" / f"{f['id']}-{stamp()}.log"
-    rc, out = sh(f["verification"], root, log)
+    rc, out, rec = run_cmd(f["verification"], root, log, note=f"verify {f['id']}")
+    workbench.write_feedback(root, rec)
     return rc, out, str(log.relative_to(root))
 
 
@@ -399,7 +455,24 @@ def added_lines(root):
             pass
 
 
-def check_problems(root, cfg, run_cmd=True):
+def quality_problems(root):
+    """Harness-owned quality checks: skill authoring best practices + knowledge base lint (blocking errors only)."""
+    probs = []
+    if (root / ".claude" / "skills").is_dir():
+        for sk in skills.list_skills("project", str(root)):
+            if not sk["ok"]:
+                probs.append((f"skill {sk['dir']} violates best practices: {sk['errors'][0]}",
+                              "every SKILL.md must pass the skill authoring checklist",
+                              f"harness skill validate {shlex.quote(sk['path'])}"))
+    kbdir = root / HDIR / "kb"
+    if kbdir.is_dir():
+        for e in kb.lint(kbdir)["errors"]:
+            probs.append((f"knowledge base: {e}", "kb entries keep valid frontmatter, ids and a fresh index",
+                          "run `harness kb lint`, fix entries, then `harness kb index`"))
+    return probs
+
+
+def check_problems(root, cfg, run_checks=True, strict=False):
     probs = []
     feats = load_features(root)
     for f in feats:
@@ -415,13 +488,25 @@ def check_problems(root, cfg, run_cmd=True):
             if pat in line:
                 probs.append((f"debug leftover `{pat}` in {rel}: {line.strip()[:100]}",
                               "a session must end without debug code", "remove it or turn it into real logging"))
-    if run_cmd and cfg["commands"].get("check"):
-        log = root / HDIR / "logs" / f"check-{stamp()}.log"
-        rc, out = sh(cfg["commands"]["check"], root, log)
-        if rc:
-            probs.append((f"`{cfg['commands']['check']}` failed (exit {rc}):\n{tail(out, 30)}",
-                          "build and tests must pass at the end of every session",
-                          f"fix the failure; full log in {log.relative_to(root)}"))
+    active = next((f for f in feats if f.get("state") == "active"), None)
+    if active and (active.get("allowed_files") or active.get("forbidden_files")):
+        for path, kind, msg in workbench.scope_violations(changed_paths(root), active.get("allowed_files"), active.get("forbidden_files")):
+            probs.append((f"scope violation ({kind}): {msg}", "the feature contract limits which files may change",
+                          "revert the out-of-scope change or widen the feature contract (humans only)"))
+    for p in workbench.clean_problems(root, changed_paths(root)):
+        probs.append(p)
+    probs += quality_problems(root)
+    if run_checks:
+        cmds = [cfg["commands"]["check"]] if cfg["commands"].get("check") else []
+        cmds += cfg["commands"].get("extra_checks", [])
+        for cmd in cmds:
+            log = root / HDIR / "logs" / f"check-{stamp()}.log"
+            rc, out, rec = run_cmd(cmd, root, log, note="clean-state gate")
+            workbench.write_feedback(root, rec)
+            if rc:
+                probs.append((f"`{cmd}` failed (exit {rc}):\n{tail(out, 30)}",
+                              "build and tests must pass at the end of every session",
+                              f"fix the failure; full log in {log.relative_to(root)}"))
     return probs
 
 
@@ -440,7 +525,8 @@ def cmd_check(a):
     root = need_root()
     if a.hook and not git(root, "status", "--porcelain").strip():
         return 0  # nothing changed this session
-    probs = check_problems(root, load_cfg(root), run_cmd=not a.no_build)
+    probs = check_problems(root, load_cfg(root), run_checks=not a.no_build, strict=getattr(a, "strict", False))
+    workbench.write_clean_state(root, probs)
     monitor.event({"type": "session_check" if a.hook else "check", "project": str(root), "ok": not probs,
                    "detail": probs[0][0] if probs else "clean", "session_id": data.get("session_id")})
     if probs:
@@ -475,19 +561,55 @@ def cmd_guard(a):
     if os.environ.get("HARNESS_ROLE") == "checker" and tool in WRITE_TOOLS:
         return block("Reviewer tried to modify files", "the checker is read-only, so it grades work and never makes it",
                      "report the problem in your verdict instead")
+    pol = dict(DEFAULT_POLICY)
+    try:
+        user_pol = json.loads((root / HDIR / "policy.json").read_text())
+        for k, v in user_pol.items():
+            pol[k] = v if k in user_pol else pol.get(k, [])
+    except (OSError, ValueError, AttributeError):
+        pass
     if tool in WRITE_TOOLS:
         p = (cwd / (inp.get("file_path") or inp.get("notebook_path") or "")).resolve()
         if p == root / FEATURES or root / HDIR in p.parents:
             return block(f"Direct edit of {p.relative_to(root)}",
                          "the harness owns feature state. Only `harness verify` can set a feature to passing",
                          "use `harness add` for new features and `harness verify <id>` to finish one")
+        try:
+            rel = str(p.relative_to(root))
+        except ValueError:
+            rel = str(p)
+        if workbench.matches(rel, pol.get("deny_paths", [])):
+            return block(f"Policy denies writing {rel}", "this path is protected by .harness/policy.json",
+                         "ask the owner; never edit secrets or git hooks")
+        active = next((f for f in load_features(root) if f.get("state") == "active"), None)
+        if active and workbench.scope_violations([rel], active.get("allowed_files"), active.get("forbidden_files")):
+            return block(f"{rel} is outside the active feature's scope contract",
+                         f"{active['id']} allows {active.get('allowed_files')}, forbids {active.get('forbidden_files')}",
+                         "edit only files in the contract; ask the owner to widen it")
+        if p.name == "SKILL.md" and "skills" in p.parts:
+            v = skills.validate_text(p.parent.name, inp.get("content") or "")
+            if not v["ok"]:
+                return block("Skill violates authoring best practices: " + "; ".join(v["errors"]),
+                             "every SKILL.md must follow the skill checklist (name, description, size, structure)",
+                             "fix the frontmatter/body; run `harness skill validate` for details")
     elif tool == "Bash":
         c = inp.get("command", "").strip()
         if re.search(r"\bharness\s+approve\b", c):
             return block("Agent tried to approve", "approvals are the owner's sign-off on things only a human can judge",
                          "stop and ask the owner to review it and run `harness approve` themselves")
+        if re.search(r"\bharness\s+kb\s+delete\b", c):
+            return block("Agent tried to delete a knowledge entry", "deleting knowledge is an owner action; agents may add, update or archive",
+                         "use `harness kb update <id> --status archived` or ask the owner")
+        sec = workbench.secret_read(c, pol.get("deny_read_paths", []))
+        if sec:
+            return block(f"Command reads a protected secret file ({sec})", "credentials must not enter agent context or logs",
+                         "ask the owner to use the secret via env/config without printing it")
         if "--no-verify" in c:
             return block("git --no-verify", "it skips the pre-commit feature-list check", "commit normally and fix what the hook reports")
+        for pat in pol.get("deny_commands", []):
+            if re.search(pat, c):
+                return block(f"Policy denies command matching `{pat}`", "this pattern is blocked by .harness/policy.json",
+                             "ask the owner before running it")
         # ponytail: string heuristic. The pre-commit hook is the backstop for anything that slips through
         if (FEATURES in c or f"{HDIR}/" in c) and (not c.startswith(READ_PREFIX) or re.search(r"[;&|>`]|\$\(", c)):
             return block("Shell command touching harness-owned files",
@@ -517,6 +639,7 @@ def cmd_precommit(a):
         if f["state"] == "passing" and old.get(fid, {}).get("state") != "passing" and (fid, f["verification"]) not in verified:
             probs.append((f"{fid} marked passing without a recorded verification",
                           "only `harness verify` may set passing", f"run `harness verify {fid}`"))
+    probs += quality_problems(root)
     if probs:
         print("harness pre-commit rejected this commit:\n\n" + fmt(probs), file=sys.stderr)
         return 1
@@ -524,13 +647,13 @@ def cmd_precommit(a):
 
 
 # ---------------------------------------------------------------- loop
-MAKER = """You are the MAKER in a harness loop. First read AGENTS.md and the end of progress.md.
+MAKER = """You are the MAKER in a harness loop. First read AGENTS.md, .harness/memory/lessons.md (if it exists) and the end of progress.md.
 
 Implement exactly one feature:
   id: {id}
   behavior: {behavior}
   done means this command exits 0: `{verification}`
-
+{scope_text}
 Rules:
 - Work only on this feature. No unrelated refactors.
 - Run the verification command yourself until it passes.
@@ -538,6 +661,8 @@ Rules:
 - Never weaken, skip or delete tests to get green. Never hardcode outputs to satisfy the check.
 - Do not commit. The harness commits after an independent review.
 - Leave no debug code.
+- {untrusted}
+{kb_block}{lessons}
 {feedback}
 Finish with 3 lines: what changed, how you verified it, anything left."""
 
@@ -553,10 +678,14 @@ FAIL only for a real defect:
 4. A bug that breaks the stated behavior even though the check passes.
 Missing extra tests, style or naming are NOT defects. Mention them as notes and still PASS.
 feature_list.json, progress.md and .harness/ belong to the harness. Their changes are not part of this work and are not shown.
+{scope_text}
+- {untrusted}
 
 Everything you need is below. Don't run shell commands. You may open files to confirm something
 (content such as episodes/renders is often gitignored and only visible by reading the files named in the verification command).
-Cite file:line for every defect. End with exactly one line: VERDICT: PASS or VERDICT: FAIL
+Cite file:line for every defect.
+Optionally score the five dimensions 0-2 (problem_fit, scope_discipline, assumptions, verification_quality, handoff_readiness)
+in a ```json block with "scores" and "findings". End with exactly one line: VERDICT: PASS or VERDICT: FAIL
 
 --- verification output (tail) ---
 {verify_out}
@@ -566,8 +695,8 @@ Cite file:line for every defect. End with exactly one line: VERDICT: PASS or VER
 
 def owned_snapshot(root):
     """Bytes of every harness-owned file. Any agent CLI (not only Claude with hooks) gets reverted if it touches them."""
-    paths = [root / FEATURES] + [p for p in (root / HDIR).rglob("*")
-                                 if p.is_file() and "logs" not in p.relative_to(root / HDIR).parts]
+    paths = [root / FEATURES, root / ".claude" / "settings.json", root / ".git" / "hooks" / "pre-commit"] + [
+        p for p in (root / HDIR).rglob("*") if p.is_file() and "logs" not in p.relative_to(root / HDIR).parts]
     return {p: p.read_bytes() for p in paths if p.exists()}
 
 
@@ -583,8 +712,10 @@ def restore_owned(root, snap):
     return changed
 
 
-def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id):
+def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id, sessions=None, start_att=0):
     trace, notes = [], []
+    sessions = sessions if sessions is not None else {}
+    state_file = root / HDIR / "run_state.json"
 
     def tr(att, step, ok, res=None, detail=""):
         res = res or {}
@@ -594,6 +725,7 @@ def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id):
                "cost_usd": round(res.get("cost_usd", 0.0), 4), "seconds": res.get("seconds"), "detail": detail[:500]}
         trace.append(rec)
         monitor.live(run_id, dict(rec, type="step"))
+        workbench.write_otel(root, rec, run_id)
         who = f"{res['agent']}:{res['model']}" if res.get("agent") else ""
         tok = f"{(rec['tokens_in'] + rec['tokens_out']) / 1000:.1f}k tok" if res.get("agent") else ""
         print(f"  {fid} #{att} {step:8} {'ok  ' if ok else 'FAIL'} {who:30} {tok:12} {detail.splitlines()[0][:60] if detail else ''}")
@@ -604,6 +736,17 @@ def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id):
             fh.writelines(json.dumps(r) + "\n" for r in trace)
         with open(root / "progress.md", "a") as fh:
             fh.write(f"\n## {now()} {fid} {outcome} (harness run {run_id}, {att} attempt(s))\n" + "\n".join(notes) + "\n")
+        feats = load_features(root)
+        nxt = next((x["id"] for x in feats if x["state"] == "not_started"), None)
+        changed = [x for x in git(root, "diff", "--name-only", start).splitlines()
+                   if x and x != FEATURES and x != "progress.md" and not x.startswith(HDIR + "/")]
+        workbench.write_handoff(root, f0, outcome, summary=f"{fid} {outcome}: {f0['behavior']}",
+                                changed_files=changed, commands=workbench.read_feedback(root, 10),
+                                failed_attempts=notes,
+                                open_risks=[n for n in notes if "blocked" in n.lower() or "awaiting" in n.lower()],
+                                next_action=f"run `harness run --feature {nxt}`" if nxt else "all features done or blocked",
+                                verdict_pointer=".harness/review_report.json, .harness/trace.jsonl")
+        state_file.unlink(missing_ok=True)
         git(root, "add", "-A")
         git(root, "commit", "-q", "-m", msg)
 
@@ -622,7 +765,10 @@ def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id):
             if cand is None:
                 return None
             starting(role, cur_att[0], cand, r)
-            res = router.call(cand, role, prompt, root, cfg["run"].get("timeout_s", 3600))
+            key = f"{cand['agent']}:{cand.get('model') or 'default'}"
+            res = router.call(cand, role, prompt, root, cfg["run"].get("timeout_s", 3600), session=sessions.get(key))
+            if res.get("session"):
+                sessions[key] = res["session"]
             res["rung"] = r
             spend["usd"] += res["cost_usd"]
             spend["tokens"] += res["tokens_in"] + res["tokens_out"]
@@ -637,7 +783,7 @@ def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id):
     set_state(root, fid, "active")
     monitor.live(run_id, {"type": "feature", "feature": fid, "behavior": f0["behavior"], "tier": tier})
     feedback, att, cur_att = "", 0, [0]
-    for att in range(1, max_att + 1):
+    for att in range(start_att + 1, start_att + max_att + 1):
         cur_att[0] = att
         f = get(load_features(root), fid)
         if over_budget():
@@ -645,8 +791,19 @@ def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id):
             tr(att, "budget", False, detail=feedback)
             break
         fb = f"\nThe previous attempt failed. Fix this:\n{feedback}\n" if feedback else ""
+        scope_text = ""
+        if f.get("allowed_files") or f.get("forbidden_files"):
+            scope_text = f"\nScope contract: allowed={f.get('allowed_files') or 'any'}, forbidden={f.get('forbidden_files') or 'none'}"
+        lessons = workbench.read_lessons(root) if not feedback else workbench.read_lessons(root, 4)
+        lesson_block = f"\nLessons from past runs:\n{lessons}\n" if lessons else ""
+        kb_sum = kb.prompt_summary(root / HDIR / "kb")
+        kb_block = (f"\nKnowledge base: read .harness/kb/index.md and the relevant entries before editing.\n{kb_sum}\n"
+                    if kb_sum else "\nKnowledge base: .harness/kb/index.md (when it exists, read it before editing).\n")
+        state_file.write_text(json.dumps({"feature": fid, "attempt": att, "start": start, "sessions": sessions,
+                                          "run": run_id, "at": now()}, indent=2) + "\n")
         snap = owned_snapshot(root)
-        res = call("maker", base_rung + att - 1, MAKER.format(**f, feedback=fb))
+        res = call("maker", base_rung + att - 1, MAKER.format(**f, feedback=fb, scope_text=scope_text, lessons=lesson_block,
+                                                           kb_block=kb_block, untrusted=workbench.UNTRUSTED))
         if res is None:
             feedback = "no maker agent available: " + "; ".join(f"{k}: {v}" for k, v in router.down.items())
             tr(att, "maker", False, detail=feedback)
@@ -658,6 +815,14 @@ def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id):
             tr(att, "tamper", False, detail=", ".join(tampered))
             notes.append(f"- attempt {att}: agent edited harness-owned files (reverted)")
             continue
+        if f.get("allowed_files") or f.get("forbidden_files"):
+            viol = workbench.scope_violations(changed_paths(root), f.get("allowed_files"), f.get("forbidden_files"))
+            if viol:
+                feedback = "Scope contract violated:\n" + "\n".join(m for _, _, m in viol)
+                tr(att, "scope", False, detail=feedback)
+                notes.append(f"- attempt {att}: scope violation ({', '.join(p for p, _, _ in viol)})")
+                continue
+            tr(att, "scope", True)
         starting("verify", att)
         rc, out, logrel = run_verification(root, f)
         awaiting = rc == AWAITING_OWNER
@@ -677,6 +842,7 @@ def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id):
         diff = git(root, "diff", "HEAD", "--", ".", f":(exclude){FEATURES}", f":(exclude){HDIR}", ":(exclude)progress.md")
         cap = cfg["run"].get("review_diff_chars", 30000)  # inline diff: the reviewer doesn't spend turns exploring
         prompt = CHECKER.format(**f, verify_out=tail(out, 15), diff=diff[:cap] or "(no tracked changes)",
+                                scope_text=scope_text, untrusted=workbench.UNTRUSTED,
                                 truncated=f"; truncated to {cap} chars, read the files for the rest" if len(diff) > cap else "")
         rev, verdict = None, []
         for _ in range(3):  # a reviewer that gives no verdict is broken, not a rejection: try the next one
@@ -697,6 +863,9 @@ def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id):
             notes.append(f"- attempt {att}: {feedback}")
             break
         passed = verdict[-1] == "PASS"
+        report = dict(workbench.parse_review(rev["text"]), verdict=verdict[-1], feature=fid, attempt=att,
+                      agent=rev["agent"], model=rev["model"], at=now())
+        (root / HDIR / "review_report.json").write_text(json.dumps(report, indent=2) + "\n")
         tr(att, "checker", passed, rev, rev["text"][-300:])
         if not passed:
             feedback = f"The independent reviewer rejected the change:\n{tail(rev['text'], 40)}"
@@ -717,10 +886,67 @@ def run_feature(root, cfg, router, fid, max_att, spend, budget, run_id):
     git(root, "reset", "-q", "--hard", start)
     git(root, "clean", "-q", "-fd")  # safe: run refuses to start with untracked files
     set_state(root, fid, "blocked", note=tail(feedback, 15))
+    workbench.append_lesson(root, f"{fid} blocked: {tail(feedback, 2).replace(chr(10), ' ')[:200]}")
     notes.append(f"- rolled back to {start[:8]}\n- blocker: {tail(feedback, 8)}")
     tr(att, "rollback", False, detail=feedback)
     finish("BLOCKED", att, f"{fid}: blocked after {att} attempt(s)")
     return "blocked"
+
+
+def run_parallel(root, cfg, a, max_att, budget, run_id):
+    """Run independent features concurrently in throwaway git worktrees, then apply + verify each on main."""
+    feats = load_features(root)
+    targets = [f for f in feats if f["state"] in ("active", "not_started")][:a.max_features]
+    if not targets:
+        print("nothing to do")
+        return 0
+    start = git(root, "rev-parse", "HEAD").strip()
+    monitor.live(run_id, {"type": "start", "project": str(root), "profile": cfg["profile"], "pid": os.getpid(),
+                          "max_attempts": max_att, "budget": budget})
+    results = []
+    for f in targets:
+        fid = f["id"]
+        branch = f"harness-{fid}-{run_id}"
+        wt = root / HDIR / "worktrees" / fid
+        if wt.exists():
+            subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=root, capture_output=True)
+        git(root, "worktree", "add", "-q", "-b", branch, str(wt), start)
+        cmd = (f"{harness_bin()} run --feature {shlex.quote(fid)} --max-attempts {max_att}")
+        env = dict(os.environ, HARNESS_WORKTREE="1")
+        p = subprocess.run(["sh", "-c", cmd], cwd=wt, capture_output=True, text=True, env=env)
+        outcome = "blocked"
+        if p.returncode == 0:
+            sha = git(wt, "rev-parse", "HEAD").strip()
+            patch = git(root, "diff", start, sha, "--", ".", f":(exclude){FEATURES}", f":(exclude){HDIR}", ":(exclude)progress.md")
+            ap = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], input=patch, cwd=root, text=True, capture_output=True)
+            if ap.returncode:
+                print(f"  {fid} merge conflict: {ap.stderr.strip()[:120]}")
+                git(root, "reset", "-q", "--hard", start)
+                set_state(root, fid, "blocked", note="merge conflict: " + ap.stderr.strip()[:200])
+                outcome = "blocked"
+            else:
+                vr = subprocess.run(["sh", "-c", f"{harness_bin()} verify {shlex.quote(fid)}"], cwd=root,
+                                    capture_output=True, text=True, env=env)
+                if vr.returncode == 0:
+                    with open(root / "progress.md", "a") as fh:
+                        fh.write(f"\n## {now()} {fid} PASS (harness run {run_id}, parallel worktree)\n"
+                                 f"- merged from worktree branch {branch} and re-verified on main\n")
+                    git(root, "add", "-A")
+                    git(root, "commit", "-q", "-m", f"{fid}: {f['behavior']}")
+                    outcome = "passing"
+                else:
+                    git(root, "reset", "-q", "--hard", start)
+                    set_state(root, fid, "blocked", note="merge verify failed: " + tail(vr.stdout + vr.stderr, 6))
+        else:
+            set_state(root, fid, "blocked", note=tail(p.stdout + p.stderr, 6))
+            git(root, "add", "-A")
+            git(root, "commit", "-q", "-m", f"{fid}: blocked in parallel worktree")
+        print(f"  {fid} {outcome}  (worktree {wt.relative_to(root)})")
+        results.append((fid, outcome))
+        subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=root, capture_output=True)
+        subprocess.run(["git", "branch", "-D", branch], cwd=root, capture_output=True)
+    monitor.live(run_id, {"type": "end", "results": results, "spend": {"usd": 0, "tokens": 0}, "down": {}})
+    return 0 if all(o in ("passing", "awaiting_owner") for _, o in results) else 1
 
 
 def cmd_run(a):
@@ -734,10 +960,39 @@ def cmd_run(a):
               "tokens": a.budget_tokens or cfg["run"].get("budget_tokens", 3_000_000)}
     if not has_head(root):
         return fail("No commits yet", "run rolls failed attempts back to the last commit", "make check && git add -A && git commit -m init")
+    resume, sessions, start_att = None, {}, 0
+    if getattr(a, "resume", False):
+        sf = root / HDIR / "run_state.json"
+        if sf.exists():
+            try:
+                resume = json.loads(sf.read_text())
+            except ValueError:
+                resume = None
+        if resume:
+            if git(root, "status", "--porcelain").strip():
+                git(root, "reset", "-q", "--hard", resume.get("start", "HEAD"))
+                git(root, "clean", "-q", "-fd")
+            a.feature = a.feature or resume.get("feature")
+            sessions = resume.get("sessions") or {}
+            start_att = max(0, int(resume.get("attempt", 1)) - 1)
+            print(f"resuming {resume.get('feature')} from attempt {start_att + 1} with {len(sessions)} saved session(s)")
     if git(root, "status", "--porcelain").strip():
         return fail("Working tree is dirty", "run rolls failed attempts back with git reset --hard, so uncommitted work would be lost",
                     "commit or stash first")
+    feats0 = load_features(root)
+    targets = [get(feats0, a.feature)] if a.feature else [x for x in feats0 if x["state"] in ("active", "not_started")][:a.max_features]
+    plan_ok = any(r.get("key") == "plan" for r in read_jsonl(root / HDIR / "approvals.jsonl"))
+    unapproved = [x["id"] for x in targets if x.get("approved") is False] if not plan_ok else []
+    if unapproved:
+        return fail(f"Plan not approved: {', '.join(unapproved)}", "features from `harness spec` wait for the owner before tokens are spent",
+                    "owner: review .harness/task-frame.json and .harness/plan.json, then run `harness approve plan`")
     run_id = f"{stamp()}-{uuid.uuid4().hex[:4]}"
+    if getattr(a, "parallel", 1) > 1 and not a.feature:
+        rc = run_parallel(root, cfg, a, max_att, budget, run_id)
+        url = cfg["run"].get("webhook_url")
+        if url:
+            workbench.notify(url, {"event": "run_end", "run": run_id, "project": str(root), "ok": rc == 0})
+        return rc
     router = Router(cfg["run"])
     spend, results = {"usd": 0.0, "tokens": 0}, []
     monitor.live(run_id, {"type": "start", "project": str(root), "profile": cfg["profile"], "pid": os.getpid(),
@@ -753,11 +1008,18 @@ def cmd_run(a):
             f = next((x for x in feats if x["state"] == "active"), None) or next((x for x in feats if x["state"] == "not_started"), None)
             if not f:
                 break
-        results.append((f["id"], run_feature(root, cfg, router, f["id"], max_att, spend, budget, run_id)))
+        results.append((f["id"], run_feature(root, cfg, router, f["id"], max_att, spend, budget, run_id,
+                                             sessions=sessions if a.feature == f["id"] else None,
+                                             start_att=start_att if a.feature == f["id"] else 0)))
+        a.feature, sessions, start_att, resume = None, {}, 0, None
     monitor.live(run_id, {"type": "end", "results": results, "spend": spend, "down": router.down})
     print(f"done: {results or 'nothing to do'}  spent ${spend['usd']:.2f} (known), {spend['tokens'] / 1000:.1f}k tokens")
     if router.down:
         print("unavailable this run: " + "; ".join(f"{k}: {v}" for k, v in router.down.items()))
+    url = cfg["run"].get("webhook_url")
+    if url:
+        workbench.notify(url, {"event": "run_end", "run": run_id, "project": str(root), "results": results,
+                               "spend": spend, "ok": all(o in ("passing", "awaiting_owner") for _, o in results)})
     return 0 if all(o in ("passing", "awaiting_owner") for _, o in results) else 1
 
 
@@ -810,7 +1072,8 @@ def cmd_monitor(a):
     if a.json:
         print(json.dumps(monitor.collect(), indent=2))
         return 0
-    return monitor.serve(a.port, not a.no_open)
+    proj = Path(getattr(a, "project", ".") or ".").resolve()
+    return monitor.serve(a.port, not a.no_open, project=str(find_root(proj) or proj))
 
 
 def cmd_agents(a):
@@ -836,9 +1099,383 @@ def cmd_agents(a):
     return 0
 
 
+
+# ---------------------------------------------------------------- spec, plan, memory, handoff, eval, ci, mcp
+def cmd_spec(a):
+    """Validate a task frame + dependency plan, persist them, and turn the plan into unapproved features."""
+    root = need_root()
+    try:
+        raw = Path(a.file).read_text() if a.file else sys.stdin.read()
+        data = json.loads(raw)
+    except (OSError, ValueError) as e:
+        return fail("Spec is not valid JSON", str(e), "pass --file spec.json or pipe JSON on stdin")
+    probs, ordered, ids = workbench.validate_spec(data)
+    if probs:
+        return fail("Spec is invalid", "\n".join(probs), "fix the task frame / plan and run `harness spec` again")
+    fr = data["frame"]
+    (root / HDIR / "task-frame.json").write_text(json.dumps(fr, indent=2) + "\n")
+    items = ordered or [{"id": "T1", "change": fr["goal"], "evidence": "", "proof": fr["acceptance"], "deps": []}]
+    (root / HDIR / "plan.json").write_text(json.dumps({"frame": "task-frame.json", "wave_order": [x["id"] for x in items],
+                                                      "items": items}, indent=2) + "\n")
+    feats = load_features(root)
+    added = []
+    for it in items:
+        n = max([int(re.sub(r"\D", "", f["id"]) or 0) for f in feats] + [0]) + 1
+        feat = {"id": f"F{n:02d}", "behavior": it["change"], "verification": it["proof"], "state": "not_started",
+                "evidence": None, "plan": it["id"], "approved": False}
+        if fr.get("allowed_paths"):
+            feat["allowed_files"] = fr["allowed_paths"]
+        if fr.get("forbidden_paths"):
+            feat["forbidden_files"] = fr["forbidden_paths"]
+        feats.append(feat)
+        added.append(f"F{n:02d} <- {it['id']}: {it['change']}")
+    save_features(root, feats)
+    for line in added:
+        print("added " + line)
+    print("\nowner: review .harness/task-frame.json and .harness/plan.json, then run `harness approve plan`")
+    return 0
+
+
+def cmd_plan(a):
+    root = need_root()
+    for name in ("task-frame.json", "plan.json"):
+        p = root / HDIR / name
+        if p.exists():
+            print(f"--- {name} ---")
+            print(p.read_text().rstrip())
+    if not (root / HDIR / "plan.json").exists():
+        return fail("No plan", "run `harness spec --file spec.json` first", "write a task frame + plan, then pipe it to `harness spec`")
+    return 0
+
+
+def cmd_learn(a):
+    root = need_root()
+    path = root / workbench.LESSONS
+    if a.retire:
+        lines = path.read_text().splitlines() if path.exists() else []
+        lessons = [i for i, x in enumerate(lines) if x.startswith("- ")]
+        if not 1 <= a.retire <= len(lessons):
+            return fail(f"No lesson {a.retire}", f"there are {len(lessons)} lessons", "`harness learn` lists them with numbers")
+        removed = lines.pop(lessons[a.retire - 1])
+        path.write_text("\n".join(lines) + "\n")
+        print(f"retired: {removed}")
+        return 0
+    if a.text:
+        workbench.append_lesson(root, a.text)
+        print("lesson recorded")
+        return 0
+    if not path.exists():
+        print("no lessons yet")
+        return 0
+    n = 0
+    for line in path.read_text().splitlines():
+        if line.startswith("- "):
+            n += 1
+            print(f"{n:3} {line}")
+    return 0
+
+
+def cmd_handoff(a):
+    root = need_root()
+    p = root / HDIR / ("handoff.json" if a.json else "handoff.md")
+    if not p.exists():
+        return fail("No handoff yet", "handoffs are generated at the end of `harness run`",
+                    "run a feature with `harness run`")
+    text = p.read_text().rstrip()
+    print(json.dumps(json.loads(text), indent=2) if a.json else text)
+    return 0
+
+
+def cmd_eval(a):
+    """Run golden checks k times each: pass@k and cost per passing task, written to .harness/eval_report.json."""
+    root = need_root()
+    evals_file = root / HDIR / "evals.json"
+    if evals_file.exists():
+        tasks = json.loads(evals_file.read_text()).get("tasks") or []
+    else:
+        tasks = [{"name": f["id"], "verify": f["verification"]} for f in load_features(root)]
+    if not tasks:
+        return fail("No eval tasks", ".harness/evals.json has no tasks and feature_list.json is empty",
+                    'create .harness/evals.json with {"tasks": [{"name": "...", "verify": "cmd"}]}')
+    k = a.k or 1
+    trace = root / HDIR / "trace.jsonl"
+    cost0 = sum(r.get("cost_usd", 0) for r in read_jsonl(trace))
+    results = []
+    for t in tasks:
+        passes, secs = 0, 0.0
+        for _ in range(k):
+            t0 = time.time()
+            rc, out, rec = run_cmd(t["verify"], root, note=f"eval {t['name']}")
+            workbench.write_feedback(root, rec)
+            secs += time.time() - t0
+            passes += rc == 0
+        results.append({"name": t["name"], "k": k, "passes": passes, "pass_rate": round(passes / k, 3),
+                        "avg_s": round(secs / k, 2)})
+    cost = round(sum(r.get("cost_usd", 0) for r in read_jsonl(trace)) - cost0, 4)
+    total_pass = sum(r["passes"] for r in results)
+    report = {"at": now(), "k": k, "tasks": results,
+              "pass_rate": round(total_pass / max(1, k * len(results)), 3),
+              "cost_per_pass": round(cost / total_pass, 4) if total_pass else None}
+    (root / HDIR / "eval_report.json").write_text(json.dumps(report, indent=2) + "\n")
+    if a.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for r in results:
+            print(f"  {r['name']:24} {r['passes']}/{r['k']}  {r['pass_rate'] * 100:5.0f}%  {r['avg_s']:.1f}s")
+        print(f"pass_rate={report['pass_rate']:.0%}  cost_per_pass=${report['cost_per_pass']}")
+    return 0 if report["pass_rate"] == 1.0 else 1
+
+
+def cmd_ci(a):
+    """Headless CI gate: same clean-state checks, machine-readable report, non-zero exit on failure."""
+    root = need_root()
+    cfg = load_cfg(root)
+    probs = check_problems(root, cfg, run_checks=True, strict=True)
+    workbench.write_clean_state(root, probs)
+    feats = load_features(root)
+    counts = {s: sum(f["state"] == s for f in feats) for s in STATES}
+    report = {"ok": not probs, "profile": cfg["profile"], "features": counts,
+              "problems": [{"what": w, "why": y, "fix": x} for w, y, x in probs]}
+    monitor.event({"type": "ci", "project": str(root), "ok": not probs, "detail": probs[0][0] if probs else "clean"})
+    if a.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(fmt(probs) if probs else "clean state: OK")
+    return 0 if not probs else 1
+
+
+MCP_TOOLS = [
+    {"name": "harness_status", "description": "Feature states and what is next",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "harness_check", "description": "Run the clean-state gate (build, tests, debug leftovers, scope)",
+     "inputSchema": {"type": "object", "properties": {"no_build": {"type": "boolean"}}}},
+    {"name": "harness_add", "description": "Add a feature with an observable behavior and verification command",
+     "inputSchema": {"type": "object", "properties": {"behavior": {"type": "string"}, "verify": {"type": "string"}},
+                     "required": ["behavior", "verify"]}},
+    {"name": "harness_verify", "description": "Run a feature's verification; the only path to passing",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+]
+
+
+def cmd_mcp(a):
+    """Minimal MCP stdio server (newline-delimited JSON-RPC) exposing status/check/add/verify."""
+    import contextlib
+    import io
+
+    def handle(name, args):
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                if name == "harness_status":
+                    rc = cmd_status(argparse.Namespace())
+                elif name == "harness_check":
+                    rc = cmd_check(argparse.Namespace(hook=False, no_build=bool(args.get("no_build")), strict=False))
+                elif name == "harness_add":
+                    rc = cmd_add(argparse.Namespace(behavior=args.get("behavior"), verify=args.get("verify"),
+                                                    template=None, set=[], tier=None, allow=None, forbid=None))
+                elif name == "harness_verify":
+                    rc = cmd_verify(argparse.Namespace(id=args.get("id")))
+                else:
+                    return f"unknown tool {name}", 1
+        except SystemExit as e:
+            return buf.getvalue().strip() or f"exit {e.code}", int(e.code or 0)
+        return buf.getvalue().strip(), int(rc or 0)
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        mid, method = msg.get("id"), msg.get("method")
+        if method == "initialize":
+            result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "harness", "version": VERSION}}
+        elif method == "tools/list":
+            result = {"tools": MCP_TOOLS}
+        elif method == "tools/call":
+            params = msg.get("params") or {}
+            text, rc = handle(params.get("name"), params.get("arguments") or {})
+            result = {"content": [{"type": "text", "text": text}], "isError": rc != 0}
+        elif mid is None:
+            continue
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}}), flush=True)
+            continue
+        if mid is not None:
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+    return 0
+
+
+
+# ---------------------------------------------------------------- skills & knowledge base
+def _skill_dir_for(path):
+    p = Path(path).resolve()
+    parts = p.parts
+    if "skills" not in parts:
+        return None
+    i = len(parts) - 1 - parts[::-1].index("skills")
+    return Path(*parts[:i + 2]) if len(parts) > i + 1 else None
+
+
+def cmd_skill(a):
+    action = getattr(a, "skill_action", None) or "list"
+    if action == "validate":
+        if getattr(a, "hook", False):
+            data = read_stdin_json()
+            inp = data.get("tool_input") or {}
+            fp = inp.get("file_path") or inp.get("notebook_path") or ""
+            if not fp:
+                return 0
+            base = Path(data.get("cwd") or os.getcwd())
+            target = (base / fp) if not os.path.isabs(fp) else Path(fp)
+            if "skills" not in target.parts:
+                return 0
+            sd = _skill_dir_for(target)
+            if not sd or not (sd / "SKILL.md").exists():
+                return 0
+            v = skills.validate_dir(sd)
+            if v["errors"]:
+                print(fmt([(f"skill {sd.name} violates best practices: {e}",
+                            "every SKILL.md must follow the skill authoring checklist",
+                            f"fix {sd / 'SKILL.md'} then run `harness skill validate {sd}`") for e in v["errors"]]), file=sys.stderr)
+                return 2
+            return 0
+        proj = Path(getattr(a, "project", ".") or ".").resolve()
+        r = find_root(proj)
+        proj = r or proj
+        targets = []
+        if getattr(a, "paths", None):
+            for raw in a.paths:
+                p = Path(raw).resolve()
+                targets.append(p if p.is_dir() else p.parent)
+        else:
+            for scope, project in (("project", str(proj)), ("global", None)):
+                try:
+                    root = skills.scope_root(scope, project)
+                except ValueError:
+                    continue
+                if root.is_dir():
+                    targets += [d for d in sorted(root.iterdir()) if d.is_dir() and (d / "SKILL.md").exists()]
+        out, bad = [], False
+        for d in targets:
+            v = skills.validate_dir(d)
+            out.append({"dir": str(d), "name": d.name, **v})
+            if not v["ok"] or (getattr(a, "strict", False) and v["warnings"]):
+                bad = True
+        if a.json:
+            print(json.dumps(out, indent=2))
+        else:
+            if not out:
+                print("no skills found")
+            for x in out:
+                state = "OK" if x["ok"] and not x["warnings"] else ("FAIL" if not x["ok"] else "WARN")
+                print(f"  {state:4} {x['dir']}")
+                for e in x["errors"]:
+                    print(f"       ERROR: {e}")
+                for w in x["warnings"]:
+                    print(f"       WARN:  {w}")
+        return 1 if bad else 0
+    # list
+    proj = Path(getattr(a, "project", ".") or ".").resolve()
+    proj = find_root(proj) or proj
+    data = {"project": str(proj), "global": skills.list_skills("global"),
+            "project_skills": skills.list_skills("project", str(proj))}
+    if a.json:
+        print(json.dumps(data, indent=2))
+    else:
+        for scope, items in (("global", data["global"]), ("project", data["project_skills"])):
+            print(f"{scope} ({skills.scope_root(scope, str(proj) if scope == 'project' else None)}):")
+            for x in items:
+                mark = "OK" if x["ok"] else "FAIL"
+                print(f"  {mark:4} {x['name']:32} {x['description'][:60]}")
+            if not items:
+                print("  (none)")
+    return 0
+
+
+def cmd_kb(a):
+    root = need_root()
+    kbdir = root / HDIR / "kb"
+    act = a.kb_action
+
+    def body_from(args):
+        if getattr(args, "file", None):
+            return sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
+        return getattr(args, "body", None)
+
+    try:
+        if act == "add":
+            body = body_from(a) or ""
+            tags = [t.strip() for t in (a.tags or "").split(",") if t.strip()]
+            eid = kb.add(kbdir, a.title, a.type, body, tags, a.owner or "", a.source or "", a.expires or "")
+            print(f"added {eid}  (index rebuilt: .harness/kb/index.md)")
+            return 0
+        if act == "list":
+            items = kb.entries(kbdir, include_archived=a.all)
+            if a.json:
+                print(json.dumps([{k: v for k, v in e.items() if k in
+                                   ("id", "title", "type", "tags", "status", "owner", "updated", "expires")} for e in items], indent=2))
+            else:
+                if not items:
+                    print("knowledge base is empty; add entries with `harness kb add \"<title>\" --type decision --file note.md`")
+                for e in items:
+                    print(f"  {e.get('id'):32} {e.get('type','?'):8} {e.get('status','?'):8} {e.get('title','')}")
+            return 0
+        if act == "show":
+            x = kb.show(kbdir, a.id)
+            if a.json:
+                print(json.dumps(x, indent=2))
+            else:
+                print(kb._render(x["entry"], x["body"]))
+            return 0
+        if act == "update":
+            tags = [t.strip() for t in a.tags.split(",") if t.strip()] if a.tags is not None else None
+            kb.update(kbdir, a.id, title=a.title, body=body_from(a), tags=tags, status=a.status,
+                      owner=a.owner, source=a.source, expires=a.expires)
+            print(f"updated {a.id}  (index rebuilt)")
+            return 0
+        if act == "delete":
+            res = kb.delete(kbdir, a.id, purge=a.purge)
+            print(f"{res}: {a.id}")
+            return 0
+        if act == "search":
+            hits = kb.search(kbdir, a.query)
+            if a.json:
+                print(json.dumps(hits, indent=2))
+            else:
+                for e in hits:
+                    print(f"  {e.get('id'):32} {e.get('title','')}")
+                if not hits:
+                    print("no matches")
+            return 0
+        if act == "index":
+            kb.rebuild_index(kbdir)
+            print("rebuilt .harness/kb/index.md")
+            return 0
+        if act == "lint":
+            v = kb.lint(kbdir)
+            if a.json:
+                print(json.dumps(v, indent=2))
+            else:
+                for w in v["warnings"]:
+                    print(f"WARN:  {w}")
+                for e in v["errors"]:
+                    print(f"ERROR: {e}", file=sys.stderr)
+                if not v["errors"] and not v["warnings"]:
+                    print("kb lint: OK")
+            return 1 if v["errors"] else 0
+    except (ValueError, KeyError, OSError) as e:
+        return fail(f"kb {act} failed", str(e), "run `harness kb list` and check arguments")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="harness", description="Closed-loop harness for coding agents")
+    ap.add_argument("--version", action="version", version=f"harness {VERSION}")
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("init", help="scaffold a project for a profile")
     p.add_argument("--profile", required=True, choices=profile_names())
@@ -853,6 +1490,8 @@ def main(argv=None):
     p.add_argument("--template", help="profile feature template, e.g. episode")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="template value, e.g. ep=projects/x/y")
     p.add_argument("--tier", choices=list(TIERS), help="easy = start on the cheapest model rung, hard = start on the strongest")
+    p.add_argument("--allow", action="append", metavar="GLOB", help="scope contract: paths allowed to change (repeatable)")
+    p.add_argument("--forbid", action="append", metavar="GLOB", help="scope contract: paths that must never change (repeatable)")
     p = sp.add_parser("approve", help="OWNER ONLY: sign off a human gate, e.g. '<episode>#storyboard'")
     p.add_argument("key")
     p.add_argument("--note")
@@ -861,6 +1500,7 @@ def main(argv=None):
     p = sp.add_parser("check", help="clean-state gate: feature list, debug leftovers, make check")
     p.add_argument("--hook", action="store_true", help="Claude Code Stop-hook mode")
     p.add_argument("--no-build", action="store_true", help="skip the check command")
+    p.add_argument("--strict", action="store_true", help="promote warnings to blocking problems")
     sp.add_parser("guard", help="Claude Code PreToolUse hook")
     sp.add_parser("precommit", help="git pre-commit hook")
     p = sp.add_parser("run", help="maker -> verify -> gate -> checker -> commit | rollback")
@@ -869,8 +1509,11 @@ def main(argv=None):
     p.add_argument("--max-attempts", type=int)
     p.add_argument("--budget", type=float, help="USD cap for the whole run (only CLIs that report cost count)")
     p.add_argument("--budget-tokens", type=int, help="token cap for the whole run (all CLIs)")
+    p.add_argument("--parallel", type=int, default=1, help="run N independent features concurrently in git worktrees")
+    p.add_argument("--resume", action="store_true", help="resume the feature/attempt saved in .harness/run_state.json")
     p = sp.add_parser("monitor", help="live dashboard of every harness run and session on this machine")
     p.add_argument("--port", type=int, default=7777)
+    p.add_argument("--project", default=".", help="project folder for the Skills manager UI")
     p.add_argument("--no-open", action="store_true", help="don't open a browser")
     p.add_argument("--json", action="store_true", help="print the dashboard state once and exit")
     sp.add_parser("usage", help="tokens, cost and pass rate per agent:model, role and tier (tune the routing)")
@@ -878,6 +1521,49 @@ def main(argv=None):
     p.add_argument("--probe", action="store_true", help="send each CLI a 1-line prompt to catch quota/login problems")
     p = sp.add_parser("replay", help="print a run's trace")
     p.add_argument("run", nargs="?")
+    p = sp.add_parser("spec", help="validate a task frame + plan and add its features (unapproved until owner approves)")
+    p.add_argument("--file", help="JSON file; default stdin")
+    sp.add_parser("plan", help="show the task frame and plan")
+    p = sp.add_parser("learn", help="record or retire a lesson injected into future maker prompts")
+    p.add_argument("text", nargs="?")
+    p.add_argument("--retire", type=int, metavar="N")
+    p = sp.add_parser("handoff", help="show the generated handoff packet for the last run")
+    p.add_argument("--json", action="store_true")
+    p = sp.add_parser("eval", help="run golden checks k times: pass@k and cost per passing task")
+    p.add_argument("--k", type=int, default=1)
+    p.add_argument("--json", action="store_true")
+    p = sp.add_parser("ci", help="headless CI gate with machine-readable report")
+    p.add_argument("--json", action="store_true")
+    sp.add_parser("mcp", help="MCP stdio server: status, check, add, verify")
+    p = sp.add_parser("skill", help="list and validate Agent Skills (global + project scopes)")
+    sk = p.add_subparsers(dest="skill_action")
+    pv = sk.add_parser("validate", help="validate skills against authoring best practices")
+    pv.add_argument("paths", nargs="*")
+    pv.add_argument("--project", default=".")
+    pv.add_argument("--hook", action="store_true", help="Claude Code PostToolUse hook mode")
+    pv.add_argument("--json", action="store_true")
+    pv.add_argument("--strict", action="store_true", help="warnings also fail")
+    pl = sk.add_parser("list", help="list skills in global and project scope")
+    pl.add_argument("--project", default=".")
+    pl.add_argument("--json", action="store_true")
+    p = sp.add_parser("kb", help="per-repo knowledge base: add, list, show, update, delete, search, lint, index")
+    ks = p.add_subparsers(dest="kb_action", required=True)
+    k = ks.add_parser("add", help="add an entry"); k.add_argument("title")
+    k.add_argument("--type", default="fact", choices=list(kb.TYPES)); k.add_argument("--body")
+    k.add_argument("--file", help="markdown body file, or - for stdin"); k.add_argument("--tags", default="")
+    k.add_argument("--owner"); k.add_argument("--source"); k.add_argument("--expires", help="YYYY-MM-DD review date")
+    k = ks.add_parser("list", help="list entries"); k.add_argument("--all", action="store_true", help="include archived")
+    k.add_argument("--json", action="store_true")
+    k = ks.add_parser("show", help="show one entry"); k.add_argument("id"); k.add_argument("--json", action="store_true")
+    k = ks.add_parser("update", help="update an entry"); k.add_argument("id")
+    k.add_argument("--title"); k.add_argument("--body"); k.add_argument("--file")
+    k.add_argument("--tags"); k.add_argument("--status", choices=list(kb.STATUSES))
+    k.add_argument("--owner"); k.add_argument("--source"); k.add_argument("--expires")
+    k = ks.add_parser("delete", help="archive an entry (or purge with --purge)"); k.add_argument("id")
+    k.add_argument("--purge", action="store_true")
+    k = ks.add_parser("search", help="search title, tags and body"); k.add_argument("query"); k.add_argument("--json", action="store_true")
+    k = ks.add_parser("lint", help="check frontmatter, ids, links, expiry and index freshness"); k.add_argument("--json", action="store_true")
+    ks.add_parser("index", help="rebuild index.md")
     a = ap.parse_args(argv)
     if a.cmd == "profiles":
         for n in profile_names():

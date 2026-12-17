@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness · Skills</title>
+<style>
+:root { color-scheme: light; --page:#f9f9f9; --surface:#fff; --ink:#191919; --ink-2:#666; --grid:#e7e7e7; --ring:rgba(11,11,11,.10);
+  --s1:#257de0; --good:#0aac23; --good-ink:#006c10; --warning:#fbb315; --critical:#dc3c3d; }
+@media (prefers-color-scheme: dark) { :root { color-scheme: dark; --page:#0b0b0b; --surface:#191919; --ink:#efefef; --ink-2:#9c9c9c; --grid:#303030; --ring:rgba(255,255,255,.10); --s1:#338ced; --good-ink:#53c556; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--page); color:var(--ink); font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; }
+.wrap { max-width:1100px; margin:0 auto; padding:20px 16px 48px; }
+header { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
+h1 { font-size:20px; margin:0; font-weight:650; }
+a { color:var(--s1); }
+.spacer { flex:1; }
+.muted { color:var(--ink-2); }
+.small { font-size:12px; }
+.card { background:var(--surface); border:1px solid var(--ring); border-radius:12px; padding:16px; margin-bottom:16px; }
+button { background:var(--surface); color:var(--ink); border:1px solid var(--ring); border-radius:8px; padding:6px 10px; cursor:pointer; font:inherit; font-size:13px; }
+button.primary { background:var(--s1); color:#fff; border-color:transparent; }
+button.danger { color:var(--critical); }
+button:disabled { opacity:.5; cursor:not-allowed; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible { outline:2px solid var(--s1); outline-offset:2px; }
+input, textarea { width:100%; background:var(--page); color:var(--ink); border:1px solid var(--ring); border-radius:8px; padding:8px 10px; font:inherit; }
+textarea { min-height:220px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px; }
+label { display:block; font-size:12px; color:var(--ink-2); margin:10px 0 4px; }
+.tabs { display:flex; gap:6px; }
+.tab.on { background:var(--s1); color:#fff; border-color:transparent; }
+.row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+table { width:100%; border-collapse:collapse; font-size:13px; }
+th, td { text-align:left; padding:8px; border-bottom:1px solid var(--grid); vertical-align:top; }
+th { font-weight:600; color:var(--ink-2); font-size:12px; }
+.badge { display:inline-block; border-radius:999px; padding:1px 8px; font-size:12px; border:1px solid var(--ring); white-space:nowrap; }
+.badge.ok { color:var(--good-ink); border-color:var(--good); }
+.badge.bad { color:var(--critical); border-color:var(--critical); }
+.badge.warn { border-color:var(--warning); }
+.err { background:color-mix(in srgb, var(--critical) 10%, transparent); border:1px solid var(--critical); border-radius:8px; padding:8px 10px; font-size:12px; margin-top:10px; }
+.warnbox { background:color-mix(in srgb, var(--warning) 12%, transparent); border:1px solid var(--warning); border-radius:8px; padding:8px 10px; font-size:12px; margin-top:10px; }
+.empty { color:var(--ink-2); padding:14px 4px; }
+code { font-size:12px; background:var(--grid); padding:1px 5px; border-radius:4px; }
+.hidden { display:none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Agent Skills</h1>
+    <span class="muted small">validated against the skill-authoring checklist on every save</span>
+    <span class="spacer"></span>
+    <a href="/">Monitor</a>
+  </header>
+
+  <div class="card">
+    <div class="row">
+      <div class="tabs" role="tablist" aria-label="Skill scope">
+        <button class="tab on" id="tab-global" role="tab" aria-selected="true" type="button">Global</button>
+        <button class="tab" id="tab-project" role="tab" aria-selected="false" type="button">Project</button>
+      </div>
+      <span class="spacer"></span>
+      <div class="row" id="project-wrap">
+        <label for="project" style="margin:0">Project folder</label>
+        <input id="project" style="width:320px" placeholder="/path/to/project">
+        <button id="load" type="button">Load</button>
+      </div>
+      <button class="primary" id="new" type="button">New skill</button>
+    </div>
+    <div class="small muted" id="roots" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card" id="list-card">
+    <div id="list"></div>
+  </div>
+
+  <div class="card hidden" id="editor-card">
+    <h2 id="editor-title" style="font-size:15px;margin:0 0 4px">New skill</h2>
+    <div class="small muted" id="editor-scope"></div>
+    <label for="name">Name (lowercase letters, numbers, hyphens; max 64)</label>
+    <input id="name" placeholder="processing-pdfs" autocomplete="off">
+    <label for="description">Description (third person; what it does + when to use it; max 1024 chars)</label>
+    <textarea id="description" style="min-height:70px" placeholder="Extract text from PDF files. Use when working with PDFs or the user mentions forms or extraction."></textarea>
+    <label for="body">SKILL.md body (markdown; keep under 500 lines, move details to reference files)</label>
+    <textarea id="body" placeholder="## Quick start&#10;..."></textarea>
+    <div id="errors" class="err hidden" role="alert"></div>
+    <div id="warnings" class="warnbox hidden"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="save" type="button">Save</button>
+      <button id="cancel" type="button">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+let scope = "global", editing = null, data = null;
+
+const savedProject = (() => { try { return localStorage.getItem("harness-project") || ""; } catch (e) { return ""; } })();
+$("project").value = savedProject || "";
+
+function setScope(s) {
+  scope = s;
+  $("tab-global").classList.toggle("on", s === "global");
+  $("tab-project").classList.toggle("on", s === "project");
+  $("tab-global").setAttribute("aria-selected", s === "global");
+  $("tab-project").setAttribute("aria-selected", s === "project");
+  $("project-wrap").classList.toggle("hidden", s === "global");
+  render();
+}
+$("tab-global").onclick = () => setScope("global");
+$("tab-project").onclick = () => setScope("project");
+$("load").onclick = () => {
+  const p = $("project").value.trim();
+  try { localStorage.setItem("harness-project", p); } catch (e) {}
+  load();
+};
+
+async function load() {
+  const p = $("project").value.trim();
+  const q = p ? "?project=" + encodeURIComponent(p) : "";
+  const r = await fetch("/api/skills" + q, { cache: "no-store" });
+  const j = await r.json();
+  if (!r.ok) { $("list").innerHTML = `<div class="err">${esc(j.error || "failed to load")}</div>`; return; }
+  data = j;
+  $("roots").textContent = "Global: " + j.global_path + "  ·  Project: " + j.project_path;
+  render();
+}
+
+function render() {
+  if (!data) return;
+  const items = scope === "global" ? data.global : data.project;
+  if (!items.length) {
+    $("list").innerHTML = `<div class="empty">No ${esc(scope)} skills yet. Use <b>New skill</b> to create one.</div>`;
+    return;
+  }
+  $("list").innerHTML = `<table><thead><tr><th>Name</th><th>Description</th><th>Status</th><th>Files</th><th></th></tr></thead><tbody>` +
+    items.map((s) => `<tr>
+      <td><b>${esc(s.name)}</b><div class="small muted">${esc(s.dir)}/SKILL.md · ${s.lines} lines</div></td>
+      <td>${esc(s.description)}</td>
+      <td>${s.ok ? `<span class="badge ok">valid</span>` : `<span class="badge bad">${s.errors.length} error(s)</span>`}
+        ${s.warnings.length ? `<span class="badge warn">${s.warnings.length} warning(s)</span>` : ""}
+        ${s.errors.slice(0, 2).map((e) => `<div class="small" style="color:var(--critical)">${esc(e)}</div>`).join("")}
+        ${s.warnings.slice(0, 2).map((w) => `<div class="small muted">${esc(w)}</div>`).join("")}</td>
+      <td class="small">${esc(s.files.join(", "))}</td>
+      <td><div class="row"><button type="button" data-edit="${esc(s.dir)}">Edit</button>
+        <button type="button" class="danger" data-del="${esc(s.dir)}">Delete</button></div></td>
+    </tr>`).join("") + `</tbody></table>`;
+  $("list").querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => openEditor(b.dataset.edit));
+  $("list").querySelectorAll("[data-del]").forEach((b) => b.onclick = () => remove(b.dataset.del));
+}
+
+function showErrors(errors, warnings) {
+  $("errors").classList.toggle("hidden", !errors.length);
+  $("errors").innerHTML = errors.map((e) => `<div>${esc(e)}</div>`).join("");
+  $("warnings").classList.toggle("hidden", !warnings.length);
+  $("warnings").innerHTML = warnings.map((w) => `<div>${esc(w)}</div>`).join("");
+}
+
+function openEditor(dir) {
+  editing = dir || null;
+  $("editor-card").classList.remove("hidden");
+  $("editor-title").textContent = editing ? "Edit " + editing : "New skill";
+  $("editor-scope").textContent = "Scope: " + scope + (scope === "project" ? " · " + (data ? data.project_path : "") : " · " + (data ? data.global_path : ""));
+  $("name").disabled = !!editing;
+  $("name").value = editing || "";
+  $("description").value = "";
+  $("body").value = "";
+  showErrors([], []);
+  if (editing) {
+    const p = $("project").value.trim();
+    const q = (scope === "project" && p ? "?project=" + encodeURIComponent(p) : "");
+    fetch(`/api/skills/${scope}/${encodeURIComponent(editing)}${q}`, { cache: "no-store" })
+      .then((r) => r.json()).then((s) => {
+        if (s.error) { showErrors([s.error], []); return; }
+        $("description").value = s.description || "";
+        $("body").value = s.body || "";
+        showErrors(s.errors || [], s.warnings || []);
+      });
+  }
+  $("editor-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  (editing ? $("description") : $("name")).focus();
+}
+
+$("new").onclick = () => openEditor(null);
+$("cancel").onclick = () => { $("editor-card").classList.add("hidden"); editing = null; };
+
+async function save() {
+  const payload = {
+    scope, project: $("project").value.trim(), name: $("name").value.trim(),
+    description: $("description").value.trim(), body: $("body").value,
+  };
+  const url = editing ? `/api/skills/${scope}/${encodeURIComponent(editing)}` : "/api/skills";
+  const r = await fetch(url, { method: editing ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  const j = await r.json().catch(() => ({ error: "bad response" }));
+  if (!r.ok) { showErrors(j.errors || [j.error || "save failed"], []); return; }
+  if (j.warnings && j.warnings.length) { showErrors([], j.warnings); }
+  $("editor-card").classList.add("hidden");
+  editing = null;
+  await load();
+}
+$("save").onclick = save;
+
+async function remove(dir) {
+  if (!confirm(`Delete skill "${dir}" from ${scope} scope? This cannot be undone.`)) return;
+  const p = $("project").value.trim();
+  const q = scope === "project" && p ? "?project=" + encodeURIComponent(p) : "";
+  const r = await fetch(`/api/skills/${scope}/${encodeURIComponent(dir)}${q}`, { method: "DELETE" });
+  if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.error || "delete failed"); }
+  await load();
+}
+
+load().then(() => setScope("global"));
+</script>
+</body>
+</html>

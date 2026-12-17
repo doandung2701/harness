@@ -16,6 +16,7 @@ How the token spend stays balanced against quality:
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -30,7 +31,7 @@ def default_agents(maker_tools, checker_tools):
     """Command templates. {prompt} and {model} are filled in; model_args are dropped when no model is set."""
     return {
         "claude": {"parse": "claude", "cmd": ["claude", "-p", "{prompt}", "--output-format", "json"],
-                   "model_args": ["--model", "{model}"],
+                   "model_args": ["--model", "{model}"], "resume_args": ["--resume", "{session}"],
                    "maker_args": ["--max-turns", "60", "--allowedTools", maker_tools],
                    "checker_args": ["--max-turns", "20", "--allowedTools", checker_tools]},
         "codex": {"parse": "codex", "cmd": ["codex", "exec", "--json", "--skip-git-repo-check"],
@@ -41,6 +42,8 @@ def default_agents(maker_tools, checker_tools):
                 "maker_args": ["--dangerously-skip-permissions"], "checker_args": ["--mode", "plan"]},
         "cursor": {"parse": "generic", "cmd": ["cursor-agent", "-p", "{prompt}", "--output-format", "json"],
                    "model_args": ["--model", "{model}"], "maker_args": ["--force"], "checker_args": []},
+        "grok": {"parse": "generic", "cmd": ["grok", "-p", "{prompt}", "--output-format", "json"],
+                 "model_args": ["--model", "{model}"], "maker_args": [], "checker_args": []},
     }
 
 
@@ -98,6 +101,7 @@ class Router:
         self.agents = run_cfg["agents"]
         self.routing = run_cfg["routing"]
         self.equivalents = run_cfg.get("equivalents", DEFAULT_EQUIVALENTS)
+        self.sandbox = run_cfg.get("sandbox") or ""  # command prefix, e.g. "sandbox-exec -f profile.sb"
         self.down = {}  # "agent", "agent:model" or "role:agent" -> reason, for the rest of this run
 
     def available(self, c, role=""):
@@ -126,11 +130,14 @@ class Router:
                 return r, cands[0]
         return None, None
 
-    def call(self, cand, role, prompt, cwd, timeout):
+    def call(self, cand, role, prompt, cwd, timeout, session=None):
         a = self.agents[cand["agent"]]
         model = cand.get("model")
-        argv = a["cmd"] + (a.get("model_args", []) if model else []) + a.get(f"{role}_args", []) + a.get("tail", [])
-        argv = [x.replace("{prompt}", prompt).replace("{model}", model or "") for x in argv]
+        resume = a.get("resume_args", []) if session and a.get("resume_args") else []
+        argv = a["cmd"] + (a.get("model_args", []) if model else []) + resume + a.get(f"{role}_args", []) + a.get("tail", [])
+        argv = [x.replace("{prompt}", prompt).replace("{model}", model or "").replace("{session}", session or "") for x in argv]
+        if self.sandbox:
+            argv = shlex.split(self.sandbox) + argv
         t0 = time.time()
         try:
             p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout,
@@ -138,14 +145,15 @@ class Router:
             out, err, rc = p.stdout, p.stderr, p.returncode
         except subprocess.TimeoutExpired:
             out, err, rc = "", f"timed out after {timeout}s", 124
-        text, ok, cost, tin, tout = parse(a.get("parse", "generic"), out, err, rc)
+        text, ok, cost, tin, tout, new_session = parse(a.get("parse", "generic"), out, err, rc)
         unavailable = not ok and bool(UNAVAILABLE.search(text + "\n" + err))
         reason = ""
         if unavailable:
             reason = tail_line(text or err)
             self.down[cand["agent"] if AUTH.search(reason) else f"{cand['agent']}:{model}"] = reason
         return {"text": text, "ok": ok, "unavailable": unavailable, "reason": reason, "cost_usd": cost, "tokens_in": tin,
-                "tokens_out": tout, "agent": cand["agent"], "model": model or "default", "seconds": round(time.time() - t0, 1)}
+                "tokens_out": tout, "agent": cand["agent"], "model": model or "default", "seconds": round(time.time() - t0, 1),
+                "session": new_session}
 
 
 def tail_line(s):
@@ -154,27 +162,31 @@ def tail_line(s):
 
 
 def parse(kind, out, err, rc):
-    """-> (text, ok, cost_usd, tokens_in, tokens_out). Cache reads aren't counted as input: they cost ~10%."""
+    """-> (text, ok, cost_usd, tokens_in, tokens_out, session_id). Cache reads aren't counted as input: they cost ~10%."""
     try:
         if kind == "claude":
             j = json.loads(out)
             u = j.get("usage") or {}
             return (str(j.get("result", "")), rc == 0 and not j.get("is_error"), float(j.get("total_cost_usd") or 0),
-                    u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0), u.get("output_tokens", 0))
+                    u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0), u.get("output_tokens", 0),
+                    j.get("session_id"))
         if kind == "agy":
             j = json.loads(out)
             u = j.get("usage") or {}
             return (str(j.get("response", "")) or err, rc == 0 and j.get("status") == "SUCCESS", 0.0,
-                    u.get("input_tokens", 0), u.get("output_tokens", 0) + u.get("thinking_tokens", 0))
+                    u.get("input_tokens", 0), u.get("output_tokens", 0) + u.get("thinking_tokens", 0),
+                    j.get("session_id") or j.get("conversation_id"))
         if kind == "codex":
-            text, tin, tout, errs = "", 0, 0, []
+            text, tin, tout, errs, sid = "", 0, 0, [], None
             for line in out.splitlines():
                 try:
                     e = json.loads(line)
                 except ValueError:
                     continue
                 t = e.get("type")
-                if t == "item.completed" and (e.get("item") or {}).get("type") == "agent_message":
+                if t == "thread.started":
+                    sid = e.get("thread_id")
+                elif t == "item.completed" and (e.get("item") or {}).get("type") == "agent_message":
                     text = e["item"].get("text", "")
                 elif t == "turn.completed":
                     u = e.get("usage") or {}
@@ -182,9 +194,9 @@ def parse(kind, out, err, rc):
                     tout += u.get("output_tokens", 0)
                 elif t in ("error", "turn.failed"):
                     errs.append(e.get("message") or (e.get("error") or {}).get("message", ""))
-            return text or "\n".join(errs) or err, rc == 0 and not errs, 0.0, tin, tout
+            return text or "\n".join(errs) or err, rc == 0 and not errs, 0.0, tin, tout, sid
         j = json.loads(out)
         text = next((str(j[k]) for k in ("result", "response", "text", "output") if k in j), out)
-        return text, rc == 0 and not j.get("is_error"), float(j.get("total_cost_usd") or 0), 0, 0
+        return text, rc == 0 and not j.get("is_error"), float(j.get("total_cost_usd") or 0), 0, 0, j.get("session_id")
     except (ValueError, AttributeError, TypeError):
-        return (out + err).strip(), rc == 0, 0.0, 0, 0
+        return (out + err).strip(), rc == 0, 0.0, 0, 0, None

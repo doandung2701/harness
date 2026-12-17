@@ -13,9 +13,13 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+from harness import skills
 
 DAY = 86400
-SESSION_IDLE = 1800  # no hook for 30 min = idle (a long tool call, e.g. a render, fires no hooks while it runs)
+SESSION_IDLE = 1800
+_PROJECT = None  # default project folder for the Skills manager UI  # no hook for 30 min = idle (a long tool call, e.g. a render, fires no hooks while it runs)
 
 
 def home():
@@ -207,25 +211,137 @@ def collect(now=None, limit=200):
 
 
 class _Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path.startswith("/api/state"):
-            body, ctype = json.dumps(collect()).encode(), "application/json"
-        elif self.path in ("/", "/index.html"):
-            body, ctype = (Path(__file__).parent / "monitor.html").read_bytes(), "text/html; charset=utf-8"
-        else:
-            self.send_error(404)
-            return
-        self.send_response(200)
+    def _send(self, code, body, ctype="application/json"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
         self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _json_body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1_000_000:
+            raise ValueError("request body too large")
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def _project(self, qs, body=None):
+        raw = (body or {}).get("project") or (qs.get("project") or [None])[0] or _PROJECT or os.getcwd()
+        return str(Path(raw).expanduser().resolve())
+
+    def _skill_route(self):
+        u = urlparse(self.path)
+        if not u.path.startswith("/api/skills"):
+            return None
+        parts = [unquote(x) for x in u.path.split("/") if x]
+        qs = parse_qs(u.query)
+        return parts, qs
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path.startswith("/api/state"):
+            self._send(200, collect())
+            return
+        if u.path in ("/", "/index.html"):
+            self._send(200, (Path(__file__).parent / "monitor.html").read_bytes(), "text/html; charset=utf-8")
+            return
+        if u.path in ("/skills", "/skills.html"):
+            self._send(200, (Path(__file__).parent / "skills.html").read_bytes(), "text/html; charset=utf-8")
+            return
+        route = self._skill_route()
+        if route:
+            parts, qs = route
+            try:
+                project = self._project(qs)
+                if len(parts) == 2:  # /api/skills
+                    self._send(200, {"project_path": project, "global_path": str(skills.global_root()),
+                                     "global": skills.list_skills("global"),
+                                     "project": skills.list_skills("project", project)})
+                elif len(parts) == 4:  # /api/skills/<scope>/<name>
+                    self._send(200, skills.get_skill(parts[2], project, parts[3]))
+                else:
+                    self._send(404, {"error": "not found"})
+            except FileNotFoundError as e:
+                self._send(404, {"error": str(e)})
+            except ValueError as e:
+                self._send(400, {"error": str(e)})
+            return
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        route = self._skill_route()
+        if not route:
+            self._send(404, {"error": "not found"})
+            return
+        parts, qs = route
+        try:
+            body = self._json_body()
+            if len(parts) != 2:
+                self._send(404, {"error": "not found"})
+                return
+            project = self._project(qs, body)
+            out = skills.create_skill(body.get("scope"), project if body.get("scope") == "project" else None,
+                                      body.get("name", ""), body.get("description", ""), body.get("body", ""))
+            self._send(201, out)
+        except FileExistsError as e:
+            self._send(409, {"error": str(e)})
+        except ValueError as e:
+            self._send(422, {"error": str(e), "errors": str(e).split("; ")})
+        except (OSError, KeyError, json.JSONDecodeError) as e:
+            self._send(400, {"error": str(e)})
+
+    def do_PUT(self):
+        route = self._skill_route()
+        if not route:
+            self._send(404, {"error": "not found"})
+            return
+        parts, qs = route
+        try:
+            body = self._json_body()
+            if len(parts) != 4:
+                self._send(404, {"error": "not found"})
+                return
+            project = self._project(qs, body)
+            out = skills.update_skill(parts[2], project if parts[2] == "project" else None, parts[3],
+                                      description=body.get("description"), body=body.get("body"),
+                                      content=body.get("content"))
+            self._send(200, out)
+        except FileNotFoundError as e:
+            self._send(404, {"error": str(e)})
+        except ValueError as e:
+            self._send(422, {"error": str(e), "errors": str(e).split("; ")})
+        except (OSError, KeyError, json.JSONDecodeError) as e:
+            self._send(400, {"error": str(e)})
+
+    def do_DELETE(self):
+        route = self._skill_route()
+        if not route:
+            self._send(404, {"error": "not found"})
+            return
+        parts, qs = route
+        try:
+            if len(parts) != 4:
+                self._send(404, {"error": "not found"})
+                return
+            project = self._project(qs)
+            skills.delete_skill(parts[2], project if parts[2] == "project" else None, parts[3])
+            self._send(200, {"deleted": parts[3], "scope": parts[2]})
+        except FileNotFoundError as e:
+            self._send(404, {"error": str(e)})
+        except ValueError as e:
+            self._send(400, {"error": str(e)})
 
     def log_message(self, *a):
         pass
 
 
-def serve(port=7777, open_browser=True):
+def serve(port=7777, open_browser=True, project=None):
+    global _PROJECT
+    _PROJECT = project
     # ponytail: localhost only, no auth. Put it behind a real proxy + auth before exposing it to a network.
     srv = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
     url = f"http://127.0.0.1:{srv.server_address[1]}/"
