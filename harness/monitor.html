@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness Monitor</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --ring: rgba(11,11,11,0.10);
+  --s1: #257de0; --s2: #f47230;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  --good-ink: #006c10; --on-warning: #0b0b0b;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --ring: rgba(255,255,255,0.10);
+    --s1: #338ced; --s2: #e76624; --good-ink: #53c556;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --ring: rgba(255,255,255,0.10);
+  --s1: #338ced; --s2: #e76624; --good-ink: #53c556;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.wrap { max-width: 1280px; margin: 0 auto; padding: 20px 16px 48px; }
+header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+h1 { font-size: 20px; margin: 0; font-weight: 650; }
+h2 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
+.muted { color: var(--ink-2); }
+.small { font-size: 12px; }
+.live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--good); display: inline-block; }
+.dot.stale { background: var(--critical); }
+.spacer { flex: 1; }
+button.theme { background: var(--surface); color: var(--ink); border: 1px solid var(--ring); border-radius: 8px; padding: 6px 10px; cursor: pointer; font: inherit; font-size: 12px; }
+.card { background: var(--surface); border: 1px solid var(--ring); border-radius: 12px; padding: 16px; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }
+.kpi .label { font-size: 12px; color: var(--ink-2); }
+.kpi .value { font-size: 28px; font-weight: 650; margin-top: 2px; }
+.kpi .sub { font-size: 12px; color: var(--ink-2); margin-top: 2px; }
+section { margin-bottom: 20px; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 12px; }
+.runs { display: grid; grid-template-columns: 1fr; gap: 12px; }
+.run-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.run-head b { font-size: 15px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 1px 8px; font-size: 12px; border: 1px solid var(--ring); white-space: nowrap; }
+.st { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.st i { font-style: normal; display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; color: #fff; font-size: 10px; }
+.st.good i { background: var(--good); } .st.critical i { background: var(--critical); }
+.st.warning i { background: var(--warning); color: var(--on-warning); } .st.serious i { background: var(--serious); }
+.st.running i { background: var(--s1); }
+.st.idle i { background: var(--ink-2); }
+.now { margin: 12px 0 10px; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--s1) 10%, transparent); }
+.now .step { font-size: 16px; font-weight: 650; }
+.pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--s1); display: inline-block; animation: p 1.4s infinite; margin-right: 6px; }
+@keyframes p { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
+.meter { height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; margin: 4px 0 2px; }
+.meter > span { display: block; height: 100%; background: var(--s1); border-radius: 4px; }
+.timeline { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 10px; }
+.tl { font-size: 11px; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--ring); white-space: nowrap; }
+.tl.ok { border-color: color-mix(in srgb, var(--good) 55%, transparent); }
+.tl.bad { border-color: color-mix(in srgb, var(--critical) 70%, transparent); }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 12px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+th { font-weight: 600; color: var(--ink-2); font-size: 12px; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+tr.click { cursor: pointer; }
+tr.click:hover td { background: color-mix(in srgb, var(--s1) 6%, transparent); }
+.scroll { overflow-x: auto; }
+.empty { color: var(--ink-2); padding: 18px 4px; }
+svg text { fill: var(--ink-2); font-size: 11px; font-family: inherit; }
+svg { display: block; max-width: 100%; height: auto; }
+.kpis > *, .grid2 > *, .runs > *, .wrap > * { min-width: 0; }  /* let grid tracks shrink below the SVG's intrinsic width */
+.path { text-decoration: underline dotted; text-decoration-color: var(--axis); text-underline-offset: 3px; cursor: help; }
+.path:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; border-radius: 3px; }
+#tip code { word-break: break-all; }
+/* run graph */
+figure.graph { margin: 12px 0 0; }
+figure.graph .gscroll { overflow-x: auto; }
+figure.graph svg { max-width: none; }  /* natural size: every graph at the same scale; scroll sideways on narrow screens */
+figure.graph figcaption { font-size: 12px; color: var(--ink-2); margin-top: 6px; }
+.gn rect.box { fill: var(--surface); stroke-width: 1.5; }
+.gn.ok rect.box { stroke: var(--good); }
+.gn.bad rect.box { stroke: var(--critical); }
+.gn.run rect.box { stroke: var(--s1); stroke-width: 2; }
+.gn.skip rect.box { stroke: var(--ink-2); stroke-dasharray: 4 3; }
+.gn.wait rect.box { stroke: var(--warning); stroke-width: 2; }
+.gn.end rect.box { stroke-width: 2.5; }
+.gn .t1 { fill: var(--ink); font-size: 12px; font-weight: 650; }
+.gn .t2, .gn .t3 { fill: var(--ink-2); font-size: 10.5px; }
+.gn .badge { stroke: var(--surface); stroke-width: 2; }
+.gn.ok .badge { fill: var(--good); } .gn.bad .badge { fill: var(--critical); } .gn.run .badge { fill: var(--s1); }
+.gn.skip .badge { fill: var(--ink-2); } .gn.wait .badge { fill: var(--warning); }
+.gn .ico { fill: #fff; font-size: 9px; font-weight: 700; } .gn.wait .ico { fill: var(--on-warning); }
+.gn.run rect.box { animation: gpulse 1.4s infinite; }
+@keyframes gpulse { 0%,100% { stroke-opacity: 1; } 50% { stroke-opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .gn.run rect.box { animation: none; } }
+.ge { fill: none; stroke: var(--axis); stroke-width: 1.5; }
+.ge.fail { stroke: var(--critical); stroke-dasharray: 5 4; }
+.ge.skip { stroke-dasharray: 4 3; }
+.gl { fill: var(--ink-2); font-size: 10px; }
+.gl.fail { fill: var(--critical); }
+.gr { fill: var(--ink-2); font-size: 11px; font-weight: 600; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--ink-2); margin-bottom: 6px; }
+.sw { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+#tip { position: fixed; pointer-events: none; background: var(--surface); color: var(--ink); border: 1px solid var(--ring);
+  border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,.15); display: none; z-index: 10; max-width: 280px; }
+code { font-size: 12px; background: var(--grid); padding: 1px 5px; border-radius: 4px; }
+.detail { font-size: 12px; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; max-height: 4.5em; overflow: hidden; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Harness monitor</h1>
+    <span class="live"><span id="dot" class="dot"></span><span id="updated">connecting…</span></span>
+    <span class="spacer"></span>
+    <span class="muted small" id="home"></span>
+    <button class="theme" id="theme" type="button">Theme</button>
+  </header>
+
+  <div class="kpis" id="kpis"></div>
+
+  <section>
+    <h2>Running now</h2>
+    <div class="runs" id="running"></div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>Tokens per hour, last 24 h</h2>
+      <div class="legend"><span><span class="sw" style="background:var(--s1)"></span>Builder</span><span><span class="sw" style="background:var(--s2)"></span>Reviewer</span></div>
+      <div id="hourly"></div>
+    </div>
+    <div class="card">
+      <h2>Tokens by agent:model, last 24 h</h2>
+      <div id="bymodel"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Agent:model performance, last 24 h</h2>
+    <div class="scroll" id="perf"></div>
+    <p class="muted small" style="margin:8px 0 0">Builder pass = the attempt's verification passed. A cheap model that rarely passes is wasting tokens on that work: start those features on a higher tier.</p>
+  </section>
+
+  <section class="card">
+    <h2>Recent runs</h2>
+    <div class="scroll" id="recent"></div>
+  </section>
+
+  <section class="card">
+    <h2>Sessions, last 24 h</h2>
+    <div class="scroll" id="sessions"></div>
+    <p class="muted small" style="margin:8px 0 0">Interactive Claude Code sessions, tracked through the harness hooks. Tokens come from each session's transcript. Working = the agent is running tools, Waiting = its turn ended, Idle = no hook for 30 min.</p>
+  </section>
+
+  <section class="card">
+    <h2>Session events, last 24 h</h2>
+    <div class="scroll" id="events"></div>
+  </section>
+</div>
+<div id="tip" role="tooltip"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const fmtTok = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n | 0);
+const fmtUsd = (n) => "$" + (n || 0).toFixed(2);
+const base = (p) => String(p || "").split("/").filter(Boolean).pop() || p;
+const dur = (s) => { s = Math.max(0, s | 0); const h = s / 3600 | 0, m = (s % 3600) / 60 | 0, x = s % 60;
+  return h ? `${h}h ${m}m` : m ? `${m}m ${String(x).padStart(2, "0")}s` : `${x}s`; };
+const ago = (t, now) => { const s = now - t; return s < 60 ? "just now" : s < 3600 ? `${s / 60 | 0} min ago` : s < 86400 ? `${s / 3600 | 0} h ago` : new Date(t * 1000).toLocaleDateString(); };
+const STATUS = {
+  passing: ["good", "✓", "Passing"], blocked: ["critical", "✕", "Blocked"], awaiting_owner: ["warning", "‖", "Awaiting owner"],
+  running: ["running", "●", "Running"], finished: ["good", "✓", "Finished"], crashed: ["serious", "!", "Crashed"],
+  interrupted: ["serious", "!", "Interrupted"], skipped: ["serious", "↷", "Skipped"],
+  working: ["running", "●", "Working"], waiting: ["warning", "‖", "Waiting for you"], idle: ["idle", "–", "Idle"], ok: ["good", "✓", "OK"], fail: ["critical", "✕", "Failed"],
+};
+const status = (k) => { const [c, i, l] = STATUS[k] || ["serious", "?", k]; return `<span class="st ${c}"><i aria-hidden="true">${i}</i>${esc(l)}</span>`; };
+const STEP_LABEL = { maker: "Builder", checker: "Reviewer", verify: "Verification", check: "Clean-state gate" };
+
+let state = null, skew = 0, lastOk = 0, open = new Set();
+
+// ---- run graph: one row per attempt; a failure sends feedback down to the next attempt, one rung up
+const NODE = { maker: "Builder", checker: "Reviewer", verify: "Verification", check: "Clean-state gate", skipped: "Fallback",
+  tamper: "Tampered", budget: "Budget", commit: "Commit", rollback: "Rollback", await: "Awaiting owner" };
+const EDGE = { maker: "changes", verify: "exit 0", check: "clean", skipped: "next agent", checker: "PASS", tamper: "", budget: "" };
+const ICON = { ok: "✓", bad: "✕", run: "●", skip: "↷", wait: "‖" };
+function featureGraph(run, fid, now, uid) {
+  const steps = run.steps.filter((s) => s.feature === fid);
+  const term = steps.find((s) => ["commit", "rollback", "await"].includes(s.step));
+  const rows = new Map();
+  for (const s of steps) {
+    if (["commit", "rollback", "await"].includes(s.step)) continue;
+    if (!rows.has(s.attempt)) rows.set(s.attempt, []);
+    rows.get(s.attempt).push(s);
+  }
+  const cur = run.status === "running" && run.current && run.current.feature === fid ? run.current : null;
+  if (cur) { if (!rows.has(cur.attempt)) rows.set(cur.attempt, []); rows.get(cur.attempt).push({ ...cur, _running: true }); }
+  if (!rows.size) return "";
+  const W = 132, H = 58, GX = 58, GY = 46, PX = 44, PY = 14;
+  const attempts = [...rows.keys()].sort((a, b) => a - b);
+  const maxCols = Math.max(...attempts.map((a) => rows.get(a).length)) + (term ? 1 : 0);
+  const vw = PX + maxCols * (W + GX), vh = PY * 2 + attempts.length * (H + GY) - GY + 8;
+  const X = (c) => PX + c * (W + GX), Y = (r) => PY + r * (H + GY);
+  let nodes = "", edges = "", rowLabels = "";
+  const node = (x, y, cls, title, l2, l3, label) => {
+    nodes += `<g class="gn ${cls}" role="listitem" aria-label="${esc(label)}"><title>${esc(label)}</title>
+      <rect class="box" x="${x}" y="${y}" width="${W}" height="${H}" rx="10"/>
+      <text class="t1" x="${x + 12}" y="${y + 19}">${esc(title)}</text>
+      <text class="t2" x="${x + 12}" y="${y + 35}">${esc(l2)}</text>
+      <text class="t3" x="${x + 12}" y="${y + 49}">${esc(l3)}</text>
+      <circle class="badge" cx="${x + W - 4}" cy="${y + 4}" r="9"/><text class="ico" x="${x + W - 4}" y="${y + 7.5}" text-anchor="middle">${ICON[cls.split(" ")[0]]}</text></g>`;
+  };
+  const arrow = (x1, y1, x2, y2, label, cls = "") => {
+    edges += `<path class="ge ${cls}" d="M${x1},${y1} L${x2 - 2},${y2}" marker-end="url(#ah${cls === "fail" ? "f" : cls === "skip" ? "skip" : ""}${uid})"/>`;
+    if (label) edges += `<text class="gl ${cls}" x="${(x1 + x2) / 2}" y="${y1 - 6}" text-anchor="middle">${esc(label)}</text>`;
+  };
+  const short = (m) => (m.length > 20 ? m.slice(0, 19) + "…" : m);
+  attempts.forEach((a, r) => {
+    const row = rows.get(a), y = Y(r);
+    const rung = (row.find((s) => s.step === "maker" && s.rung != null) || {}).rung;
+    rowLabels += `<text class="gr" x="${PX - 10}" y="${y + H / 2 + 4}" text-anchor="end">#${a}</text>`;
+    if (rung != null) rowLabels += `<text class="gl" x="${PX - 10}" y="${y + H / 2 + 17}" text-anchor="end">r${rung}</text>`;
+    row.forEach((s, c) => {
+      const x = X(c);
+      const cls = s._running ? "run" : s.step === "skipped" ? "skip" : s.ok ? "ok" : "bad";
+      const who = s.agent ? short(`${s.agent}:${s.model}`) : "";
+      const tok = (s.tokens_in || 0) + (s.tokens_out || 0);
+      const l3 = s._running ? `running ${dur(now - s.t)}` : [tok ? fmtTok(tok) + " tok" : "", s.seconds != null ? dur(s.seconds) : ""].filter(Boolean).join(" · ") ||
+        (s.ok ? "passed" : (s.detail || "").split("\n")[0].slice(0, 26));
+      const name = NODE[s.step] || s.step;
+      node(x, y, cls, name, who || (s.step === "verify" ? "your check command" : s.step === "check" ? "build · tests · lint" : ""), l3,
+        `Attempt ${a}, ${name}: ${s._running ? "running" : s.step === "skipped" ? "skipped" : s.ok ? "passed" : "failed"}. ${who} ${(s.detail || "").slice(0, 160)}`);
+      const next = row[c + 1];
+      if (next) arrow(x + W, y + H / 2, x + W + GX, y + H / 2, s.step === "skipped" ? "fallback" : EDGE[s.step] || "", s.step === "skipped" ? "skip" : "");
+    });
+    const last = row[row.length - 1];
+    const nextRow = attempts[r + 1];
+    if (nextRow != null && last && !last.ok && !last._running) {  // failure: feedback drops to the next attempt's builder
+      const x1 = X(row.length - 1) + W / 2, y1 = y + H, x2 = X(0) + W / 2, y2 = Y(r + 1);
+      const nr = (rows.get(nextRow).find((s) => s.step === "maker" && s.rung != null) || {}).rung;
+      const mid = y1 + GY / 2;
+      edges += `<path class="ge fail" d="M${x1},${y1} L${x1},${mid} L${x2},${mid} L${x2},${y2 - 2}" marker-end="url(#ahf${uid})"/>`;
+      edges += `<text class="gl fail" x="${(x1 + x2) / 2}" y="${mid - 5}" text-anchor="middle">feedback → retry${nr != null ? " on rung " + nr : ""}</text>`;
+    }
+  });
+  if (term) {
+    const r = attempts.length - 1, row = rows.get(attempts[r]), c = row.length, x = X(c), y = Y(r);
+    const cls = term.step === "commit" ? "ok end" : term.step === "await" ? "wait end" : "bad end";
+    const l2 = term.step === "commit" ? "feature passing" : term.step === "await" ? "you review + approve" : "back to start commit";
+    node(x, y, cls, NODE[term.step], l2, term.step === "rollback" ? "feature blocked" : "", `${NODE[term.step]}: ${l2}`);
+    arrow(X(c - 1) + W, y + H / 2, x, y + H / 2, term.step === "rollback" ? "max tries" : term.step === "await" ? "owner" : "PASS", term.step === "rollback" ? "fail" : "");
+  }
+  const f = run.features.find((x) => x.id === fid) || {};
+  const claim = `${fid}: ${attempts.length} attempt(s), outcome ${f.outcome || "running"}`;
+  return `<figure class="graph"><div class="gscroll"><svg viewBox="0 0 ${vw} ${vh}" width="${vw}" height="${vh}" role="img" aria-label="${esc(claim)}">
+    <defs><marker id="ah${uid}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--axis)"/></marker>
+    <marker id="ahf${uid}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--critical)"/></marker>
+    <marker id="ahskip${uid}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--axis)"/></marker></defs>
+    ${edges}${rowLabels}<g role="list">${nodes}</g></svg></div>
+    <figcaption><b>${esc(fid)}</b> ${esc((f.behavior || "").slice(0, 90))}. Each row is one attempt (r = model rung). A red arrow carries the failure down to the next attempt, one rung up.</figcaption></figure>`;
+}
+
+// theme toggle: OS default, then the viewer's choice wins (kept per browser)
+try { const t = localStorage.getItem("hm-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+$("theme").onclick = () => {
+  const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  const next = dark ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("hm-theme", next); } catch (e) {}
+};
+
+const tip = $("tip");
+function showTip(e, html) { tip.innerHTML = html; tip.style.display = "block";
+  const x = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8), y = Math.min(e.clientY + 14, innerHeight - tip.offsetHeight - 8);
+  tip.style.left = x + "px"; tip.style.top = y + "px"; }
+const hideTip = () => { tip.style.display = "none"; };
+// paths stay hidden: show the folder name, reveal the full path on hover / keyboard focus
+const pathEl = (p, label, bold) => `<span class="path" tabindex="0" data-tip="${esc(p)}" data-tip-label="${esc(label || "Project folder")}">${bold ? `<b>${esc(base(p))}</b>` : esc(base(p))}</span>`;
+const pathTip = (el) => `<div class="muted small">${esc(el.dataset.tipLabel)}</div><code>${esc(el.dataset.tip)}</code>`;
+document.addEventListener("mouseover", (e) => { const el = e.target.closest("[data-tip]"); if (el) showTip(e, pathTip(el)); });
+document.addEventListener("mousemove", (e) => { const el = e.target.closest("[data-tip]"); if (el) showTip(e, pathTip(el)); });
+document.addEventListener("mouseout", (e) => { if (e.target.closest("[data-tip]")) hideTip(); });
+document.addEventListener("focusin", (e) => { const el = e.target.closest("[data-tip]"); if (!el) return;
+  const r = el.getBoundingClientRect(); showTip({ clientX: r.left, clientY: r.bottom }, pathTip(el)); });
+document.addEventListener("focusout", (e) => { if (e.target.closest("[data-tip]")) hideTip(); });
+
+function kpis(k) {
+  const tiles = [
+    ["Active now", k.active + k.sessions_working, `${k.active} run${k.active === 1 ? "" : "s"} · ${k.sessions_working} session${k.sessions_working === 1 ? "" : "s"} working · ${k.sessions_waiting} waiting`],
+    ["Session tokens, 24 h", fmtTok(k.session_tokens_24h), "interactive agent sessions"],
+    ["Run tokens, 24 h", fmtTok(k.tokens_24h), "harness run, all agents"],
+    ["Known cost, 24 h", fmtUsd(k.usd_24h), "only CLIs that report $"],
+    ["Builder pass rate, 24 h", k.maker_pass_24h == null ? "–" : k.maker_pass_24h + "%", "attempts that passed verification"],
+    ["Features passed, 24 h", k.passing_24h, `${k.awaiting_24h} awaiting owner`],
+    ["Features blocked, 24 h", k.blocked_24h, "rolled back after max attempts"],
+  ];
+  $("kpis").innerHTML = tiles.map(([l, v, s]) => `<div class="card kpi"><div class="label">${esc(l)}</div><div class="value">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join("");
+}
+
+function sessionCard(x, now) {
+  const chk = x.last_check;
+  return `<div class="card">
+    <div class="run-head">${pathEl(x.project, "Project folder", true)}<span class="chip">Claude Code session</span>${status(x.status)}</div>
+    <div class="small" style="margin-top:6px">${esc(x.title || "Untitled session")}</div>
+    <div class="now"><div class="step">${x.status === "working" ? '<span class="pulse" aria-hidden="true"></span>' : ""}${x.status === "working" ? esc(x.detail || "working") : x.status === "waiting" ? "Turn finished, waiting for your next message" : "No activity"}</div>
+      <div class="small muted">last activity <span data-since="${x.last_seen}">${dur(now - x.last_seen)}</span> ago · session open for <span data-since="${x.started}">${dur(now - x.started)}</span></div></div>
+    <div class="kv"><span class="muted">Model</span><span>${esc(x.model || "–")}</span>
+      <span class="muted">Tokens</span><span>${fmtTok(x.tokens || 0)} over ${x.turns || 0} model turns</span>
+      <span class="muted">Tool calls</span><span>${x.tool_calls} (Bash + edits seen by the guard)</span>
+      <span class="muted">Last check</span><span>${chk ? status(chk.ok ? "ok" : "fail") + ` <span class="muted small">${esc(chk.detail.slice(0, 80))} · ${ago(chk.t, now)}</span>` : '<span class="muted">none yet</span>'}</span></div>
+  </div>`;
+}
+
+function sessionsTable(xs, now) {
+  if (!xs.length) { $("sessions").innerHTML = `<div class="empty">No interactive sessions in the last 24 h. Sessions appear when an agent works in a project set up with <code>harness init</code>.</div>`; return; }
+  $("sessions").innerHTML = `<table><thead><tr><th>Status</th><th>Project</th><th>Session</th><th>Model</th><th class="n">Tokens</th><th class="n">Tool calls</th><th>Last activity</th></tr></thead><tbody>` +
+    xs.map((x) => `<tr><td>${status(x.status)}</td><td>${pathEl(x.project, "Project folder", true)}</td><td>${esc(x.title || "Untitled")}<div class="muted small">${esc(x.detail || "")}</div></td>
+      <td class="small">${esc(x.model || "–")}</td><td class="n">${fmtTok(x.tokens || 0)}</td><td class="n">${x.tool_calls}</td><td class="small">${ago(x.last_seen, now)}</td></tr>`).join("") + `</tbody></table>`;
+}
+
+function runningCards(runs, now) {
+  const live = runs.filter((r) => r.status === "running");
+  const sess = (state.sessions || []).filter((x) => x.status !== "idle");
+  if (!live.length && !sess.length) { $("running").innerHTML = `<div class="card empty">Nothing running. Start <code>harness run</code>, or open an agent session in a harness project.</div>`; return; }
+  $("running").innerHTML = sess.map((x) => sessionCard(x, now)).join("") + live.map((r) => {
+    const f = r.features[r.features.length - 1] || {};
+    const c = r.current;
+    const budget = (r.budget && r.budget.tokens) || 0, pct = budget ? Math.min(100, 100 * r.tokens / budget) : 0;
+    const stepTxt = c ? `${esc(STEP_LABEL[c.step] || c.step)}${c.agent ? ` · ${esc(c.agent)}:${esc(c.model)}` : ""}${c.rung != null ? ` · rung ${c.rung}` : ""}` : "Between steps";
+    return `<div class="card">
+      <div class="run-head">${pathEl(r.project, "Project folder", true)}<span class="muted small">run ${esc(r.run)}</span></div>
+      <div class="small" style="margin-top:6px"><b>${esc(f.id || "")}</b> ${esc(f.behavior || "")} ${f.tier ? `<span class="chip">tier ${esc(f.tier)}</span>` : ""}</div>
+      <div class="now"><div class="step"><span class="pulse" aria-hidden="true"></span>${stepTxt}</div>
+        <div class="small muted">attempt ${c ? c.attempt : "?"} of ${r.max_attempts || "?"} · running for <span data-since="${c ? c.t : r.started}">${dur(now - (c ? c.t : r.started))}</span></div></div>
+      <div class="kv"><span class="muted">Tokens</span><span>${fmtTok(r.tokens)}${budget ? ` of ${fmtTok(budget)} budget` : ""}</span></div>
+      ${budget ? `<div class="meter" role="meter" aria-valuenow="${pct.toFixed(0)}" aria-valuemin="0" aria-valuemax="100" aria-label="token budget used"><span style="width:${pct}%"></span></div>` : ""}
+      <div class="kv"><span class="muted">Known cost</span><span>${fmtUsd(r.usd)}</span><span class="muted">Run time</span><span data-since="${r.started}">${dur(now - r.started)}</span></div>
+      ${featureGraph(r, f.id, now, "L" + r.run.replace(/[^\w]/g, ""))}
+    </div>`;
+  }).join("");
+}
+
+function hourly(h, now) {
+  const W = 560, H = 190, L = 44, B = 22, T = 8, n = h.length, bw = (W - L) / n;
+  const tot = h.map((x) => x.maker + x.checker), max = Math.max(1, ...tot);
+  if (!tot.some(Boolean)) { $("hourly").innerHTML = `<div class="empty">No tokens spent in the last 24 h.</div>`; return; }
+  const step = Math.pow(10, Math.floor(Math.log10(max))), top = Math.ceil(max / step) * step;
+  const y = (v) => T + (H - B - T) * (1 - v / top);
+  let g = "";
+  for (let i = 0; i <= 4; i++) { const v = top * i / 4; g += `<line x1="${L}" x2="${W}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${fmtTok(v)}</text>`; }
+  let bars = "";
+  h.forEach((x, i) => {
+    const x0 = L + i * bw + 1, w = Math.max(2, bw - 2), ym = y(x.maker), yc = y(x.maker + x.checker);
+    if (x.maker) bars += `<rect x="${x0}" y="${ym}" width="${w}" height="${y(0) - ym}" rx="2" fill="var(--s1)"/>`;
+    if (x.checker) bars += `<rect x="${x0}" y="${yc}" width="${w}" height="${Math.max(0, ym - yc - (x.maker ? 2 : 0))}" rx="2" fill="var(--s2)"/>`;
+    bars += `<rect class="hit" data-i="${i}" x="${L + i * bw}" y="${T}" width="${bw}" height="${H - B - T}" fill="transparent"/>`;
+  });
+  let ticks = "";
+  for (let i = 0; i < n; i += 6) { const t = new Date((now - 86400 + i * 3600) * 1000); ticks += `<text x="${L + i * bw}" y="${H - 6}">${t.getHours()}:00</text>`; }
+  $("hourly").innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Tokens per hour over the last 24 hours, builder and reviewer">${g}<line x1="${L}" x2="${W}" y1="${y(0)}" y2="${y(0)}" stroke="var(--axis)"/>${bars}${ticks}</svg>`;
+  $("hourly").querySelectorAll(".hit").forEach((r) => {
+    r.onmousemove = (e) => { const i = +r.dataset.i, x = h[i], t = new Date((now - 86400 + i * 3600) * 1000);
+      showTip(e, `<b>${t.getHours()}:00–${t.getHours() + 1}:00</b><br><span class="sw" style="background:var(--s1)"></span>Builder ${fmtTok(x.maker)}<br><span class="sw" style="background:var(--s2)"></span>Reviewer ${fmtTok(x.checker)}`); };
+    r.onmouseleave = hideTip;
+  });
+}
+
+function byModel(models) {
+  if (!models.length) { $("bymodel").innerHTML = `<div class="empty">No agent calls in the last 24 h.</div>`; return; }
+  const top = models.slice(0, 8), max = Math.max(...top.map((m) => m.tokens), 1);
+  const W = 560, rowH = 28, L = 200, R = 60, H = top.length * rowH + 4;
+  const rows = top.map((m, i) => {
+    const w = Math.max(2, (W - L - R) * m.tokens / max), yy = i * rowH + 4;
+    return `<text x="${L - 8}" y="${yy + 15}" text-anchor="end" style="fill:var(--ink)">${esc(m.model.length > 30 ? m.model.slice(0, 29) + "…" : m.model)}</text>
+      <rect x="${L}" y="${yy + 4}" width="${w}" height="16" rx="4" fill="var(--s1)"/>
+      <text x="${L + w + 6}" y="${yy + 16}">${fmtTok(m.tokens)}</text>
+      <rect class="hit" data-i="${i}" x="0" y="${yy}" width="${W}" height="${rowH}" fill="transparent"/>`;
+  }).join("");
+  $("bymodel").innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Tokens by agent and model">${rows}</svg>` +
+    (models.length > 8 ? `<div class="muted small">+${models.length - 8} more in the table below</div>` : "");
+  $("bymodel").querySelectorAll(".hit").forEach((r) => {
+    r.onmousemove = (e) => { const m = top[+r.dataset.i];
+      showTip(e, `<b>${esc(m.model)}</b><br>${fmtTok(m.tokens)} tokens · ${fmtUsd(m.usd)}<br>Builder: ${m.maker_calls} calls, ${pct(m.maker_pass, m.maker_calls)} pass<br>Reviewer: ${m.checker_calls} calls, ${pct(m.checker_pass, m.checker_calls)} pass`); };
+    r.onmouseleave = hideTip;
+  });
+}
+const pct = (a, b) => b ? Math.round(100 * a / b) + "%" : "–";
+
+function perf(models) {
+  if (!models.length) { $("perf").innerHTML = `<div class="empty">Nothing yet.</div>`; return; }
+  $("perf").innerHTML = `<table><thead><tr><th>Agent:model</th><th class="n">Builder calls</th><th class="n">Builder pass</th><th class="n">Reviewer calls</th><th class="n">Reviewer pass</th><th class="n">Tokens</th><th class="n">Tokens / call</th><th class="n">Known cost</th><th class="n">Avg time</th></tr></thead><tbody>` +
+    models.map((m) => { const calls = m.maker_calls + m.checker_calls;
+      return `<tr><td>${esc(m.model)}</td><td class="n">${m.maker_calls}</td><td class="n">${pct(m.maker_pass, m.maker_calls)}</td><td class="n">${m.checker_calls}</td><td class="n">${pct(m.checker_pass, m.checker_calls)}</td><td class="n">${fmtTok(m.tokens)}</td><td class="n">${fmtTok(m.tokens / Math.max(1, calls))}</td><td class="n">${fmtUsd(m.usd)}</td><td class="n">${dur(m.seconds / Math.max(1, calls))}</td></tr>`; }).join("") + `</tbody></table>`;
+}
+
+function recent(runs, now) {
+  if (!runs.length) { $("recent").innerHTML = `<div class="empty">No runs recorded yet in ${esc(state.home)}.</div>`; return; }
+  let html = `<table><thead><tr><th>Status</th><th>Project</th><th>Features</th><th class="n">Tokens</th><th class="n">Known cost</th><th class="n">Duration</th><th>Started</th></tr></thead><tbody>`;
+  for (const r of runs.slice(0, 25)) {
+    const d = (r.ended || now) - r.started;
+    html += `<tr class="click" data-run="${esc(r.run)}" tabindex="0" aria-expanded="${open.has(r.run)}"><td>${status(r.status)}</td><td>${pathEl(r.project, "Project folder", true)} </td>
+      <td>${r.features.map((f) => `<div class="small">${status(f.outcome)} <b>${esc(f.id)}</b> <span class="muted">${esc((f.behavior || "").slice(0, 70))}</span></div>`).join("") || '<span class="muted small">–</span>'}</td>
+      <td class="n">${fmtTok(r.tokens)}</td><td class="n">${fmtUsd(r.usd)}</td><td class="n">${dur(d)}</td><td class="small">${ago(r.started, now)}</td></tr>`;
+    if (open.has(r.run)) {
+      html += `<tr><td colspan="7">${r.features.map((f) => featureGraph(r, f.id, now, "R" + r.run.replace(/[^\w]/g, "") + f.id)).join("")}<div class="small muted" style="margin:12px 0 4px">Steps</div><table><thead><tr><th>Feature</th><th>#</th><th>Step</th><th>Result</th><th>Agent:model</th><th class="n">Tokens</th><th class="n">Time</th><th>Detail</th></tr></thead><tbody>` +
+        r.steps.map((s) => `<tr><td>${esc(s.feature)}</td><td>${s.attempt}</td><td>${esc(STEP_LABEL[s.step] || s.step)}</td><td>${status(s.step === "skipped" ? "skipped" : s.ok ? "ok" : "fail")}</td><td>${s.agent ? esc(s.agent + ":" + s.model) : ""}</td><td class="n">${s.agent ? fmtTok((s.tokens_in || 0) + (s.tokens_out || 0)) : ""}</td><td class="n">${s.seconds != null ? dur(s.seconds) : ""}</td><td><div class="detail">${esc((s.detail || "").slice(0, 400))}</div></td></tr>`).join("") +
+        `</tbody></table></td></tr>`;
+    }
+  }
+  $("recent").innerHTML = html + `</tbody></table>`;
+  $("recent").querySelectorAll("tr.click").forEach((tr) => {
+    const toggle = () => { const id = tr.dataset.run; open.has(id) ? open.delete(id) : open.add(id); recent(state.runs, state.now); };
+    tr.onclick = toggle; tr.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } };
+  });
+}
+
+function events(ev, now) {
+  if (!ev.length) { $("events").innerHTML = `<div class="empty">No guard blocks or session checks. Interactive agent sessions show up here when hooks fire.</div>`; return; }
+  const kind = { guard_block: "Guard blocked", session_check: "End-of-session check", check: "harness check" };
+  $("events").innerHTML = `<table><thead><tr><th>When</th><th>Event</th><th>Result</th><th>Project</th><th>Detail</th></tr></thead><tbody>` +
+    ev.map((e) => `<tr><td class="small">${ago(e.t, now)}</td><td>${esc(kind[e.type] || e.type)}${e.role ? ` <span class="chip">${esc(e.role)}</span>` : ""}</td>
+      <td>${e.type === "guard_block" ? status("blocked") : status(e.ok ? "ok" : "fail")}</td><td>${pathEl(e.project)}</td><td><div class="detail">${esc(e.detail)}</div></td></tr>`).join("") + `</tbody></table>`;
+}
+
+function render() {
+  const now = Date.now() / 1000 + skew;
+  $("home").innerHTML = "reading " + pathEl(state.home, "Telemetry folder");
+  kpis(state.kpi); runningCards(state.runs, now); hourly(state.hourly, now); byModel(state.models); perf(state.models); recent(state.runs, now); sessionsTable(state.sessions || [], now); events(state.events, now);
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    const first = !state;
+    state = await r.json(); skew = state.now - Date.now() / 1000; lastOk = Date.now();
+    if (first && location.hash === "#expand") state.runs.forEach((x) => open.add(x.run));  // link that opens every run graph
+    render();
+  } catch (e) { /* server gone: the status dot turns red */ }
+  setTimeout(poll, 2000);
+}
+setInterval(() => {  // tick timers between polls
+  const now = Date.now() / 1000 + skew;
+  document.querySelectorAll("[data-since]").forEach((el) => { el.textContent = dur(now - +el.dataset.since); });
+  const stale = !lastOk || Date.now() - lastOk > 6000;
+  $("dot").classList.toggle("stale", stale);
+  $("updated").textContent = stale ? (lastOk ? "connection lost" : "connecting…") : "live";
+}, 1000);
+poll();
+</script>
+</body>
+</html>
